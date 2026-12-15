@@ -56,7 +56,26 @@ jobs:
         run: choco install 7zip innosetup -y --no-progress
 
       - name: Download and verify mpv, FFmpeg, and FFprobe
-        run: python scripts/fetch_deps.py packaging
+        shell: pwsh
+        run: |
+          $logPath = Join-Path $env:RUNNER_TEMP "dependency-fetch.log"
+          python scripts/fetch_deps.py packaging *>&1 | Tee-Object -FilePath $logPath
+          $fetchExit = $LASTEXITCODE
+          if ($fetchExit -ne 0) {
+            $detail = (Get-Content $logPath | Select-Object -Last 12) -join " "
+            $detail = $detail.Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
+            Write-Output "::error title=Dependency retrieval failed::$detail"
+            exit $fetchExit
+          }
+
+      - name: Upload dependency-fetch diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-fetch-diagnostics
+          path: ${{ runner.temp }}/dependency-fetch.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Verify x64 build inputs
         shell: pwsh
