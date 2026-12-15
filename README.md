@@ -36,7 +36,7 @@
 
 ### Portable version
 
-1. Open the [TubeDesk Releases](https://github.com/maroX1245/TubeDesk/releases) page or the repository's **Actions** tab.
+1. Open the [TubeDesk Releases](https://github.com/maroX1245/openYT/releases) page or the repository's **Actions** tab.
 2. Download the latest `TubeDesk-*-win64-portable.zip` release asset or the `TubeDesk-win64-portable` Actions artifact.
 3. Extract the **entire** ZIP to a writable folder. Keep `TubeDesk.exe` and its `_internal` directory together.
 4. Run `TubeDesk.exe`.
