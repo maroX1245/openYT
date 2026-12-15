@@ -120,6 +120,26 @@ def _retryable_download_error(exc: Exception) -> bool:
     return False
 
 
+def _unlink_download_temp(path: Path) -> None:
+    """Best-effort cleanup for download temps; Windows scanners can briefly lock them."""
+    for attempt in range(6):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if os.name == "nt" and winerror in {5, 32, 33} and attempt < 5:
+                delay = 0.2 * (attempt + 1)
+                print(f"[cleanup] Windows still has a temporary download locked; retrying in {delay:.1f}s")
+                time.sleep(delay)
+                continue
+            print(
+                "[cleanup] Could not remove a temporary download; the runner will clean it up: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            return
+
+
 def _download_asset_with_curl(asset: dict, timeout: int, max_bytes: int) -> Path:
     """Fallback transfer through curl.exe, still enforcing API size and digest."""
     executable = shutil.which("curl.exe") or shutil.which("curl")
@@ -165,7 +185,7 @@ def _download_asset_with_curl(asset: dict, timeout: int, max_bytes: int) -> Path
         print(f"[verify] {asset['name']} SHA-256 OK via curl: {actual_digest}")
         return temp_path
     except Exception:
-        temp_path.unlink(missing_ok=True)
+        _unlink_download_temp(temp_path)
         raise
 
 
@@ -218,7 +238,7 @@ def _download_asset(asset: dict, timeout: int, max_bytes: int) -> Path:
                 os.close(fd)
             except OSError:
                 pass
-            temp_path.unlink(missing_ok=True)
+            _unlink_download_temp(temp_path)
             if attempt < DOWNLOAD_MAX_ATTEMPTS and _retryable_download_error(exc):
                 delay = DOWNLOAD_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
                 print(
@@ -285,6 +305,10 @@ def extract_from_7z(archive_path: str | os.PathLike, destination: str | os.PathL
 
     # Enumerate and validate the member table before handing the archive to any
     # extractor. The release digest is verified before this function is called.
+    # Prefer 7-Zip when installed: the pinned upstream mpv archive uses BCJ2,
+    # which py7zr cannot decode. Skip that failed extraction path and ensure the
+    # py7zr archive handle is closed before the native extractor opens it.
+    executable = _find_7z()
     with py7zr.SevenZipFile(archive_path, mode="r") as seven_zip:
         names = seven_zip.getnames()
         if not names:
@@ -304,20 +328,16 @@ def extract_from_7z(archive_path: str | os.PathLike, destination: str | os.PathL
             expanded = 0
         if expanded > MAX_7Z_TOTAL_BYTES:
             raise RuntimeError("The mpv archive expands beyond the configured safety limit.")
-        try:
-            seven_zip.extract(path=destination, targets=names)
-            return destination
-        except Exception as exc:
-            executable = _find_7z()
-            if not executable:
+        if executable is None:
+            try:
+                seven_zip.extract(path=destination, targets=names)
+                return destination
+            except Exception as exc:
                 raise RuntimeError(f"py7zr could not extract the mpv archive: {exc}") from exc
-            print("[mpv] py7zr could not extract this archive; trying installed 7-Zip:", exc)
+        print(f"[mpv] validated archive members; extracting with installed 7-Zip ({executable})")
 
-    # The paths were validated above. 7-Zip is used only as a compatibility
-    # fallback for archive features not supported by py7zr (for example BCJ2).
-    executable = _find_7z()
-    if not executable:
-        raise RuntimeError("A 7z extractor is required. Install py7zr or 7-Zip and retry.")
+    # Paths and expanded size were validated above; py7zr has closed the archive
+    # before the native extractor opens it (important for Windows file locking).
     subprocess.run(
         [executable, "x", "-y", f"-o{destination}", str(archive_path)],
         check=True,
@@ -608,7 +628,7 @@ def fetch_mpv() -> bool:
             return True
         finally:
             for download_path in download_paths:
-                download_path.unlink(missing_ok=True)
+                _unlink_download_temp(download_path)
     except Exception as exc:
         print("[mpv] download/extraction failed:", exc)
         return False
@@ -705,7 +725,7 @@ def fetch_ffmpeg() -> bool:
             print("[ffmpeg] ->", DEST / "ffmpeg.exe", "and", DEST / "ffprobe.exe")
             return True
         finally:
-            download_path.unlink(missing_ok=True)
+            _unlink_download_temp(download_path)
     except Exception as exc:
         print("[ffmpeg] download/verification failed:", exc)
         return False

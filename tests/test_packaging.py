@@ -3,6 +3,7 @@ import hashlib
 import json
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import py7zr
 import pytest
@@ -21,7 +22,8 @@ def test_archive_member_paths_are_confined():
     assert not fetch_deps._safe_archive_member("")
 
 
-def test_7z_extractor_unpacks_into_the_requested_staging_directory(tmp_path):
+def test_7z_extractor_unpacks_into_the_requested_staging_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(fetch_deps, "_find_7z", lambda: None)
     source = tmp_path / "source"
     source.mkdir()
     fixture = source / "codec.dll"
@@ -33,6 +35,65 @@ def test_7z_extractor_unpacks_into_the_requested_staging_directory(tmp_path):
     destination = tmp_path / "extracted"
     assert fetch_deps.extract_from_7z(archive, destination) == destination
     assert (destination / "runtime/deps/codec.dll").read_bytes() == b"local runtime fixture"
+
+
+def test_download_temp_cleanup_retries_windows_sharing_violation(monkeypatch, tmp_path):
+    path = tmp_path / "verified-download.7z"
+    path.write_bytes(b"verified archive")
+    real_unlink = Path.unlink
+    calls = []
+    delays = []
+
+    def locked_once(target, *args, **kwargs):
+        if target == path and not calls:
+            calls.append(target)
+            error = PermissionError("sharing violation")
+            error.winerror = 32
+            raise error
+        calls.append(target)
+        return real_unlink(target, *args, **kwargs)
+
+    monkeypatch.setattr(fetch_deps, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(fetch_deps.time, "sleep", delays.append)
+    monkeypatch.setattr(Path, "unlink", locked_once)
+    fetch_deps._unlink_download_temp(path)
+
+    assert calls == [path, path]
+    assert delays == [0.2]
+    assert not path.exists()
+
+
+def test_7z_extractor_prefers_external_7zip_after_member_validation(monkeypatch, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    fixture = source / "codec.dll"
+    fixture.write_bytes(b"native extractor fixture")
+    archive = tmp_path / "fixture.7z"
+    with py7zr.SevenZipFile(archive, mode="w") as seven_zip:
+        seven_zip.write(fixture, "runtime/deps/codec.dll")
+
+    destination = tmp_path / "native-extracted"
+    calls = []
+    monkeypatch.setattr(fetch_deps, "_find_7z", lambda: "7z.exe")
+
+    def forbidden_py7zr_extract(*_args, **_kwargs):
+        pytest.fail("py7zr extraction must be skipped when native 7-Zip is available")
+
+    monkeypatch.setattr(py7zr.SevenZipFile, "extract", forbidden_py7zr_extract)
+
+    def fake_7zip(command, **kwargs):
+        calls.append(command)
+        assert kwargs["check"] is True
+        assert kwargs["timeout"] == 600
+        output = Path(next(arg[2:] for arg in command if arg.startswith("-o")))
+        staged = output / "runtime" / "deps" / "codec.dll"
+        staged.parent.mkdir(parents=True)
+        staged.write_bytes(fixture.read_bytes())
+
+    monkeypatch.setattr(fetch_deps.subprocess, "run", fake_7zip)
+    assert fetch_deps.extract_from_7z(archive, destination) == destination
+    assert (destination / "runtime/deps/codec.dll").read_bytes() == b"native extractor fixture"
+    assert calls == [["7z.exe", "x", "-y", f"-o{destination}", str(archive)]]
 
 
 def test_release_archive_sha256_is_verified(monkeypatch):

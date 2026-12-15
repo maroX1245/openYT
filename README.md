@@ -116,7 +116,7 @@ Only download media you own or have permission to save. Respect YouTube's Terms 
 
 - 64-bit Python 3.11 or later.
 - Windows for the native Windows GUI/package build. On Linux/macOS, pure unit tests and source-level checks work; Tk tests run only where Tk can create a window.
-- For local Windows packaging: Inno Setup 6. A 7-Zip executable may be needed to extract an mpv release archive if `py7zr` cannot handle that archive.
+- For local Windows packaging: Inno Setup 6 and 7-Zip. The dependency fetcher validates archive members with `py7zr` and prefers 7-Zip for extraction because the pinned mpv archives use BCJ2; `py7zr` is the fallback when 7-Zip is unavailable.
 
 ### Install and run
 
@@ -145,7 +145,7 @@ Tests use mocked yt-dlp/player responses and local temporary files. They deliber
 
 On a 64-bit Windows PC:
 
-1. Install Python 3.11+, Inno Setup 6, and (if needed) 7-Zip.
+1. Install Python 3.11+, Inno Setup 6, and 7-Zip.
 2. Run `build.bat`.
 3. Find the portable ZIP under `dist\artifacts\` and the installer under `dist\installer\`.
 
