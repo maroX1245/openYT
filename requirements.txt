@@ -1,0 +1,5 @@
+customtkinter>=5.2.2,<7
+yt-dlp>=2025.1.1,<2027.0
+Pillow>=10.0.0,<14
+requests>=2.31.0,<3
+python-mpv>=1.0.5,<2

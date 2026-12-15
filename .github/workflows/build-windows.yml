@@ -1,0 +1,228 @@
+name: Windows desktop build
+
+on:
+  push:
+    branches: [main, "arena/**", "ci/**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and package Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up 64-bit Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install application and build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Validate and export application version
+        shell: pwsh
+        run: |
+          $sourceVersion = python -c "from tubedesk.utils import APP_VERSION; print(APP_VERSION)"
+          if ($LASTEXITCODE -ne 0 -or -not $sourceVersion) { throw "Could not read the TubeDesk version." }
+          if ($env:GITHUB_REF -like "refs/tags/v*" -and $env:GITHUB_REF_NAME.Substring(1) -ne $sourceVersion) {
+            throw "Release tag $env:GITHUB_REF_NAME does not match source version $sourceVersion. Update the app version before tagging."
+          }
+          "APP_VERSION=$sourceVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install 7-Zip and Inno Setup
+        shell: pwsh
+        run: choco install 7zip innosetup -y --no-progress
+
+      - name: Download and verify mpv, FFmpeg, and FFprobe
+        run: python scripts/fetch_deps.py packaging
+
+      - name: Verify x64 build inputs
+        shell: pwsh
+        run: |
+          if ([Environment]::Is64BitProcess -ne $true) { throw "Expected a 64-bit Python process." }
+          foreach ($name in @("ffmpeg.exe", "ffprobe.exe", "DEPENDENCY_SOURCES.txt")) {
+            if (-not (Test-Path "packaging\$name")) { throw "Missing runtime dependency: packaging\$name" }
+          }
+          $manifest = Get-Content "packaging\DEPENDENCY_SOURCES.txt" -Raw
+          foreach ($name in @(
+            "mpv-x86_64-20261210-git-afd386480c.7z",
+            "mpv-dev-x86_64-20261210-git-afd386480c.7z"
+          )) {
+            if (-not $manifest.Contains($name)) { throw "Pinned mpv archive missing from manifest: $name" }
+          }
+          $fullMpvHashes = [regex]::Matches($manifest, '(?m)^\s+sha256: [0-9a-f]{64}$')
+          if ($fullMpvHashes.Count -lt 2) { throw "The full published mpv SHA-256 hashes are missing from the manifest." }
+          if ([regex]::Matches($manifest, '(?m)^\s+size: [0-9]+ bytes$').Count -lt 2) {
+            throw "The published mpv archive sizes are missing from the manifest."
+          }
+          $mpv = Get-ChildItem -Path "packaging\mpv-runtime" -Recurse -File |
+            Where-Object { $_.Name -in @("mpv-2.dll", "libmpv-2.dll") } | Select-Object -First 1
+          if (-not $mpv) { throw "The mpv runtime DLL was not found under packaging\mpv-runtime." }
+          if (-not (Test-Path "assets\icon.ico")) { throw "The Windows application icon is missing." }
+
+      - name: Run automated tests
+        run: python -m pytest -q
+
+      - name: Build TubeDesk with PyInstaller
+        run: python -m PyInstaller TubeDesk.spec --noconfirm --clean
+
+      - name: Stage top-level notices and licenses
+        shell: pwsh
+        run: |
+          Copy-Item "THIRD_PARTY_NOTICES.md" "dist\TubeDesk\THIRD_PARTY_NOTICES.md" -Force
+          Copy-Item "packaging\DEPENDENCY_SOURCES.txt" "dist\TubeDesk\DEPENDENCY_SOURCES.txt" -Force
+          New-Item -ItemType Directory -Force -Path "dist\TubeDesk\licenses" | Out-Null
+          Copy-Item "licenses\*" "dist\TubeDesk\licenses" -Recurse -Force
+
+      - name: Verify bundled runtime and application metadata
+        shell: pwsh
+        run: |
+          $exe = "dist\TubeDesk\TubeDesk.exe"
+          if (-not (Test-Path $exe)) { throw "PyInstaller did not produce TubeDesk.exe." }
+          foreach ($name in @("ffmpeg.exe", "ffprobe.exe")) {
+            $found = Get-ChildItem -Path "dist\TubeDesk" -Recurse -File -Filter $name | Select-Object -First 1
+            if (-not $found) { throw "Packaged runtime dependency missing: $name" }
+          }
+          $mpv = Get-ChildItem -Path "dist\TubeDesk" -Recurse -File |
+            Where-Object { $_.Name -in @("mpv-2.dll", "libmpv-2.dll") } | Select-Object -First 1
+          if (-not $mpv) { throw "Packaged libmpv runtime library is missing." }
+          $mpvDlls = @(Get-ChildItem -Path "dist\TubeDesk" -Recurse -File -Filter "*.dll" |
+            Where-Object { $_.FullName -like "*\mpv-runtime\*" })
+          if ($mpvDlls.Count -lt 1) { throw "Packaged libmpv runtime dependencies are missing." }
+          $version = (Get-Item $exe).VersionInfo.ProductVersion
+          $expectedVersion = '{0}.0' -f $env:APP_VERSION
+          if ($version -ne $expectedVersion) { throw "Expected ProductVersion $expectedVersion, found $version." }
+          Write-Host "TubeDesk.exe ProductVersion: $version"
+          foreach ($name in @("THIRD_PARTY_NOTICES.md", "DEPENDENCY_SOURCES.txt")) {
+            if (-not (Test-Path "dist\TubeDesk\$name" -PathType Leaf)) {
+              throw "Packaged application file missing at the application root: $name"
+            }
+          }
+          if (-not (Test-Path "dist\TubeDesk\licenses" -PathType Container)) {
+            throw "Packaged third-party license directory is missing."
+          }
+          $licenseFiles = @(Get-ChildItem -Path "dist\TubeDesk\licenses" -Recurse -File)
+          if ($licenseFiles.Count -lt 1) { throw "No third-party license files were packaged." }
+
+      - name: Run packaged Windows integration smoke test
+        shell: pwsh
+        run: |
+          $smokeData = Join-Path $env:RUNNER_TEMP "TubeDesk-smoke-data"
+          $reportPath = Join-Path $env:RUNNER_TEMP "TubeDesk-smoke-report.json"
+          Remove-Item -Path @($smokeData, $reportPath) -Recurse -Force -ErrorAction SilentlyContinue
+          $env:TUBEDESK_DATA_DIR = $smokeData
+          $env:TUBEDESK_SMOKE_REPORT = $reportPath
+          $exe = (Resolve-Path "dist\TubeDesk\TubeDesk.exe").Path
+          $process = Start-Process -FilePath $exe -ArgumentList @("--ci-smoke-test") `
+            -WorkingDirectory (Split-Path $exe -Parent) -PassThru
+          try {
+            Wait-Process -Id $process.Id -Timeout 120 -ErrorAction Stop
+          } catch {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            throw "TubeDesk.exe smoke test did not exit within 120 seconds: $_"
+          }
+          $process.Refresh()
+          if (-not (Test-Path $reportPath -PathType Leaf)) {
+            throw "TubeDesk.exe did not write its smoke-test report (exit $($process.ExitCode))."
+          }
+          $smoke = Get-Content $reportPath -Raw | ConvertFrom-Json
+          $smoke | ConvertTo-Json -Depth 5 | Write-Host
+          if ($process.ExitCode -ne 0) { throw "Packaged Windows smoke test failed (exit $($process.ExitCode))." }
+          foreach ($property in @(
+            "startup", "libmpv_dll_loaded", "embedded_player_initialized", "theme_dark",
+            "theme_light", "url_parsing", "invalid_input_rejected", "library_favorites_persisted",
+            "queue_persistence", "settings_persisted", "clean_shutdown", "settings_saved_on_shutdown"
+          )) {
+            if ($smoke.$property -ne $true) { throw "Windows smoke test did not confirm $property." }
+          }
+          foreach ($name in @("ffmpeg.exe", "ffprobe.exe")) {
+            $version = $smoke.ffmpeg_versions.PSObject.Properties[$name].Value
+            if (-not $version) { throw "Windows smoke test did not confirm $name." }
+          }
+
+      - name: Create portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist\artifacts" | Out-Null
+          $portable = 'dist\artifacts\TubeDesk-{0}-win64-portable.zip' -f $env:APP_VERSION
+          Compress-Archive -Path "dist\TubeDesk\*" -DestinationPath $portable -CompressionLevel Optimal -Force
+          if (-not (Test-Path $portable)) { throw "Portable ZIP was not created." }
+          Write-Host "Created $portable"
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup compiler was not found at $iscc." }
+          & $iscc "/DAppVersion=$env:APP_VERSION" "installer\TubeDesk.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE." }
+          $installer = 'dist\installer\TubeDesk-Setup-{0}-win64.exe' -f $env:APP_VERSION
+          if (-not (Test-Path $installer)) { throw "Installer was not created: $installer" }
+          Write-Host "Created $installer"
+
+      - name: Upload portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TubeDesk-win64-portable
+          path: dist/artifacts/TubeDesk-*-win64-portable.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TubeDesk-windows-installer
+          path: dist/installer/TubeDesk-Setup-*-win64.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish tagged release assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release notes
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: TubeDesk-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: TubeDesk ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: release-assets/*
+          generate_release_notes: true

@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8.0,<10
+pyinstaller>=6.11,<7
+py7zr>=0.22,<2
