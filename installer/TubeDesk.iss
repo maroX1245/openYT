@@ -5,7 +5,7 @@
 #define AppName "TubeDesk"
 #define AppPublisher "TubeDesk"
 #define AppExeName "TubeDesk.exe"
-#define AppUrl "https://github.com/maroX1245/TubeDesk"
+#define AppUrl "https://github.com/maroX1245/openYT"
 
 [Setup]
 AppId={{9C1EE93D-9812-4E0B-BC46-8F6A58BB6D1A}
