@@ -68,38 +68,49 @@ jobs:
             exit $fetchExit
           }
 
-      - name: Upload dependency-fetch diagnostics on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: dependency-fetch-diagnostics
-          path: ${{ runner.temp }}/dependency-fetch.log
-          if-no-files-found: warn
-          retention-days: 7
-
       - name: Verify x64 build inputs
         shell: pwsh
         run: |
-          if ([Environment]::Is64BitProcess -ne $true) { throw "Expected a 64-bit Python process." }
+          function Stop-Verification {
+            param([string]$Message)
+            $detail = $Message.Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
+            Write-Output "::error title=Verify x64 build inputs::$detail"
+            throw $Message
+          }
+          if ([Environment]::Is64BitProcess -ne $true) { Stop-Verification "Expected a 64-bit Python process." }
           foreach ($name in @("ffmpeg.exe", "ffprobe.exe", "DEPENDENCY_SOURCES.txt")) {
-            if (-not (Test-Path "packaging\$name")) { throw "Missing runtime dependency: packaging\$name" }
+            if (-not (Test-Path "packaging\$name")) { Stop-Verification "Missing runtime dependency: packaging\$name" }
           }
           $manifest = Get-Content "packaging\DEPENDENCY_SOURCES.txt" -Raw
           foreach ($name in @(
             "mpv-x86_64-20261210-git-afd386480c.7z",
             "mpv-dev-x86_64-20261210-git-afd386480c.7z"
           )) {
-            if (-not $manifest.Contains($name)) { throw "Pinned mpv archive missing from manifest: $name" }
+            if (-not $manifest.Contains($name)) { Stop-Verification "Pinned mpv archive missing from manifest: $name" }
           }
-          $fullMpvHashes = [regex]::Matches($manifest, '(?m)^\s+sha256: [0-9a-f]{64}$')
-          if ($fullMpvHashes.Count -lt 2) { throw "The full published mpv SHA-256 hashes are missing from the manifest." }
-          if ([regex]::Matches($manifest, '(?m)^\s+size: [0-9]+ bytes$').Count -lt 2) {
-            throw "The published mpv archive sizes are missing from the manifest."
+          $manifestLines = $manifest -split '\r?\n'
+          $fullMpvHashes = @($manifestLines | Where-Object { $_ -match '^[ \t]+sha256: [0-9a-f]{64}$' })
+          if ($fullMpvHashes.Count -lt 2) { Stop-Verification "The full published mpv SHA-256 hashes are missing from the manifest (found $($fullMpvHashes.Count))." }
+          $mpvArchiveSizes = @($manifestLines | Where-Object { $_ -match '^[ \t]+size: [0-9]+ bytes$' })
+          if ($mpvArchiveSizes.Count -lt 2) {
+            Stop-Verification "The published mpv archive sizes are missing from the manifest (found $($mpvArchiveSizes.Count))."
           }
           $mpv = Get-ChildItem -Path "packaging\mpv-runtime" -Recurse -File |
             Where-Object { $_.Name -in @("mpv-2.dll", "libmpv-2.dll") } | Select-Object -First 1
-          if (-not $mpv) { throw "The mpv runtime DLL was not found under packaging\mpv-runtime." }
-          if (-not (Test-Path "assets\icon.ico")) { throw "The Windows application icon is missing." }
+          if (-not $mpv) { Stop-Verification "The mpv runtime DLL was not found under packaging\mpv-runtime." }
+          if (-not (Test-Path "assets\icon.ico")) { Stop-Verification "The Windows application icon is missing." }
+          Write-Host "Verified $($fullMpvHashes.Count) mpv SHA-256 values, $($mpvArchiveSizes.Count) sizes, and DLL $($mpv.FullName)."
+
+      - name: Upload Windows build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-diagnostics
+          path: |
+            ${{ runner.temp }}/dependency-fetch.log
+            packaging/DEPENDENCY_SOURCES.txt
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Run automated tests
         run: python -m pytest -q
