@@ -262,6 +262,28 @@ jobs:
           "## Packaged portable Windows smoke metrics" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           Get-Content $reportPath -Raw | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
+      - name: Summarize portable theme-switch measurements
+        if: always()
+        shell: pwsh
+        run: |
+          $reportPath = Join-Path $env:RUNNER_TEMP "TubeDesk-portable-smoke-report.json"
+          if (-not (Test-Path $reportPath -PathType Leaf)) {
+            Write-Warning "The portable smoke report is unavailable for theme profiling."
+            exit 0
+          }
+          $summaryLines = python scripts/verify_windows_smoke.py --report $reportPath --theme-summary
+          if ($LASTEXITCODE -ne 0) { throw "Could not summarize the packaged theme measurements." }
+          $summaryText = $summaryLines -join "`n"
+          "## Portable theme-switch profile" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          $summaryText | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          $report = Get-Content $reportPath -Raw | ConvertFrom-Json
+          if ($report.error -or $report.theme_max_seconds -ge 0.5) {
+            $summaryCompact = ($summaryText | ConvertFrom-Json) | ConvertTo-Json -Compress -Depth 10
+            $escaped = $summaryCompact.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            $escaped = $escaped.Replace(':', '%3A').Replace(',', '%2C')
+            Write-Output "::error file=.github/workflows/build-windows.yml,line=215,title=Portable theme profile::$escaped"
+          }
+
       - name: Create portable ZIP
         shell: pwsh
         run: |

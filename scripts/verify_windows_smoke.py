@@ -45,6 +45,138 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def _timing_summary(values: list[float]) -> dict[str, float | int]:
+    if not values:
+        return {"count": 0, "average_seconds": 0.0, "max_seconds": 0.0}
+    return {
+        "count": len(values),
+        "average_seconds": sum(values) / len(values),
+        "max_seconds": max(values),
+    }
+
+
+def summarize_theme_profile(report: dict) -> dict:
+    """Return a compact profile that can be read from a failed Actions check."""
+    details = [item for item in report.get("theme_switch_details", ()) if isinstance(item, dict)]
+    numeric_fields = {
+        "visible_switch_seconds": lambda item: item.get("visible_switch_seconds"),
+        "apply_theme_seconds": lambda item: item.get("apply_theme_seconds"),
+        "appearance_update_seconds": lambda item: (item.get("theme_profile") or {}).get(
+            "customtk_appearance_seconds"
+        ),
+        "appearance_callback_seconds": lambda item: item.get("appearance_callback_seconds"),
+        "widget_tree_recolor_seconds": lambda item: (item.get("theme_profile") or {}).get(
+            "widget_tree_recolor_seconds"
+        ),
+        "color_cget_seconds": lambda item: ((item.get("theme_profile") or {}).get(
+            "widget_tree"
+        ) or {}).get("cget_seconds"),
+        "color_mapping_seconds": lambda item: ((item.get("theme_profile") or {}).get(
+            "widget_tree"
+        ) or {}).get("color_mapping_seconds"),
+        "widget_configure_seconds": lambda item: ((item.get("theme_profile") or {}).get(
+            "widget_tree"
+        ) or {}).get("configure_seconds"),
+        "child_lookup_seconds": lambda item: ((item.get("theme_profile") or {}).get(
+            "widget_tree"
+        ) or {}).get("child_lookup_seconds"),
+        "view_callbacks_seconds": lambda item: sum((item.get("theme_profile") or {}).get(
+            "view_apply_seconds", {}
+        ).values()),
+        "downloads_rebuild_seconds": lambda item: item.get("downloads_rebuild_seconds"),
+        "downloads_rebuild_calls": lambda item: item.get("downloads_rebuild_calls"),
+        "library_refresh_calls": lambda item: item.get("library_refresh_calls"),
+        "appearance_callback_calls": lambda item: item.get("appearance_callback_calls"),
+        "appearance_image_callback_seconds": lambda item: item.get("appearance_image_callback_seconds"),
+        "ctk_image_create_seconds": lambda item: item.get("ctk_image_create_seconds"),
+        "ctk_image_cache_misses": lambda item: item.get("ctk_image_cache_misses"),
+        "idle_layout_seconds": lambda item: item.get("idle_layout_render_seconds"),
+        "pending_event_pump_seconds": lambda item: item.get("pending_event_pump_seconds"),
+        "final_layout_flush_seconds": lambda item: item.get("final_layout_flush_seconds"),
+        "pending_after_callbacks_before": lambda item: item.get("pending_after_callbacks_before"),
+        "pending_after_callbacks_after": lambda item: item.get("pending_after_callbacks_after"),
+    }
+    values_by_page: dict[str, dict[str, list[float]]] = {}
+    all_values: dict[str, list[float]] = {name: [] for name in numeric_fields}
+    widget_classes: dict[str, dict[str, float | int]] = {}
+    callback_classes: dict[str, dict[str, float | int]] = {}
+    for item in details:
+        page = str(item.get("page") or "unknown")
+        page_values = values_by_page.setdefault(page, {name: [] for name in numeric_fields})
+        for name, getter in numeric_fields.items():
+            value = getter(item)
+            if isinstance(value, (int, float)):
+                all_values[name].append(float(value))
+                page_values[name].append(float(value))
+        tree = ((item.get("theme_profile") or {}).get("widget_tree") or {})
+        for class_name, metrics in tree.get("widget_classes", {}).items():
+            total = widget_classes.setdefault(class_name, {
+                "widgets_visited": 0, "color_cget_calls": 0, "cget_seconds": 0.0,
+                "configure_calls": 0, "configure_seconds": 0.0,
+                "winfo_children_calls": 0, "child_lookup_seconds": 0.0,
+            })
+            for metric in total:
+                total[metric] += metrics.get(metric, 0)
+        for class_name, metrics in item.get("appearance_callback_by_widget_class", {}).items():
+            total = callback_classes.setdefault(class_name, {
+                "calls": 0, "seconds": 0.0, "image_calls": 0,
+                "image_seconds": 0.0, "failures": 0,
+            })
+            for metric in total:
+                total[metric] += metrics.get(metric, 0)
+    top_widget_classes = sorted(
+        widget_classes.items(), key=lambda pair: pair[1]["cget_seconds"], reverse=True,
+    )[:8]
+    top_configure_classes = sorted(
+        widget_classes.items(), key=lambda pair: pair[1]["configure_seconds"], reverse=True,
+    )[:8]
+    top_callback_classes = sorted(
+        callback_classes.items(), key=lambda pair: pair[1]["seconds"], reverse=True,
+    )[:8]
+    return {
+        "error": report.get("error"),
+        "switch_count": len(details),
+        "first_dark_to_light_seconds": report.get("theme_first_dark_to_light_seconds"),
+        "first_light_to_dark_seconds": report.get("theme_first_light_to_dark_seconds"),
+        "max_visible_seconds": report.get("theme_max_seconds"),
+        "switch_counts_by_scenario": report.get("theme_page_switch_counts", {}),
+        "timings": {name: _timing_summary(values) for name, values in all_values.items()},
+        "timings_by_scenario": {
+            page: {name: _timing_summary(values) for name, values in metrics.items()}
+            for page, metrics in values_by_page.items()
+        },
+        "widget_tree_counts": {
+            "visited_per_switch_max": max(
+                (int(((item.get("theme_profile") or {}).get("widget_tree") or {}).get(
+                    "widgets_visited", 0
+                )) for item in details), default=0,
+            ),
+            "color_cget_calls_per_switch_max": max(
+                (int(((item.get("theme_profile") or {}).get("widget_tree") or {}).get(
+                    "color_cget_calls", 0
+                )) for item in details), default=0,
+            ),
+        },
+        "slowest_widget_classes_by_cget_time": [
+            {"class": name, **metrics} for name, metrics in top_widget_classes
+        ],
+        "slowest_widget_classes_by_configure_time": [
+            {"class": name, **metrics} for name, metrics in top_configure_classes
+        ],
+        "slowest_appearance_callback_classes": [
+            {"class": name, **metrics} for name, metrics in top_callback_classes
+        ],
+        "image_profile": report.get("theme_image_profile_total", {}),
+        "library_refresh_calls": sum(
+            int(item.get("library_refresh_calls", 0)) for item in details
+        ),
+        "thumbnail_fetches": {
+            "search": sum(int(item.get("search_thumbnail_fetch_calls", 0)) for item in details),
+            "library": sum(int(item.get("library_thumbnail_fetch_calls", 0)) for item in details),
+        },
+    }
+
+
 def validate_report(report: dict, expected_install_type: str) -> None:
     _require(isinstance(report, dict), "Windows smoke report is not a JSON object.")
     if report.get("error"):
@@ -174,10 +306,17 @@ def validate_report(report: dict, expected_install_type: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", required=True, type=Path)
-    parser.add_argument("--expected-install-type", required=True, choices=("installer", "portable"))
+    parser.add_argument("--expected-install-type", choices=("installer", "portable"))
+    parser.add_argument("--theme-summary", action="store_true",
+                        help="Print a compact theme timing profile without validating other smoke gates.")
     args = parser.parse_args()
     try:
         report = json.loads(args.report.read_text(encoding="utf-8"))
+        if args.theme_summary:
+            print(json.dumps(summarize_theme_profile(report), indent=2, sort_keys=True))
+            return 0
+        if not args.expected_install_type:
+            parser.error("--expected-install-type is required unless --theme-summary is selected.")
         validate_report(report, args.expected_install_type)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         parser.error(str(exc))

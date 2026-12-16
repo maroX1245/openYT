@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from scripts.verify_windows_smoke import _TRUE_FIELDS, validate_report
+from scripts.verify_windows_smoke import _TRUE_FIELDS, summarize_theme_profile, validate_report
 
 
 def _report():
@@ -82,6 +82,44 @@ def _report():
 
 def test_windows_smoke_report_accepts_measured_target_compliant_metrics():
     validate_report(_report(), "portable")
+
+
+def test_theme_profile_summary_compacts_stage_and_widget_timings():
+    report = _report()
+    report["theme_max_seconds"] = 0.2
+    report["theme_page_switch_counts"] = {"search": 20}
+    report["theme_switch_details"][0].update({
+        "apply_theme_seconds": 0.18,
+        "appearance_callback_seconds": 0.03,
+        "appearance_callback_by_widget_class": {
+            "CTkLabel": {"calls": 2, "seconds": 0.03, "image_calls": 1,
+                         "image_seconds": 0.02, "failures": 0},
+        },
+        "theme_profile": {
+            "customtk_appearance_seconds": 0.04,
+            "widget_tree_recolor_seconds": 0.08,
+            "widget_tree": {
+                "widgets_visited": 4,
+                "color_cget_calls": 76,
+                "cget_seconds": 0.02,
+                "widget_classes": {
+                    "CTkLabel": {"widgets_visited": 2, "color_cget_calls": 38,
+                                 "cget_seconds": 0.02, "configure_calls": 1,
+                                 "configure_seconds": 0.01, "winfo_children_calls": 2,
+                                 "child_lookup_seconds": 0.002},
+                },
+            },
+            "view_apply_seconds": {"downloads": 0.01},
+        },
+    })
+
+    summary = summarize_theme_profile(report)
+
+    assert summary["switch_count"] == 100
+    assert summary["timings"]["visible_switch_seconds"]["max_seconds"] == 0.1
+    assert summary["timings"]["color_cget_seconds"]["max_seconds"] == 0.02
+    assert summary["slowest_widget_classes_by_cget_time"][0]["class"] == "CTkLabel"
+    assert summary["slowest_appearance_callback_classes"][0]["class"] == "CTkLabel"
 
 
 def test_windows_smoke_report_rejects_empty_library_render_windows():
