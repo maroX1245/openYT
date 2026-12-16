@@ -1,0 +1,110 @@
+"""Validate performance and virtualization gates for the packaged Windows smoke report."""
+from __future__ import annotations
+
+import pytest
+
+from scripts.verify_windows_smoke import _TRUE_FIELDS, validate_report
+
+
+def _report():
+    report = {field: True for field in _TRUE_FIELDS}
+    report.update({
+        "installation_type": "portable",
+        "startup_seconds": 0.2,
+        "search_render_seconds": 0.1,
+        "search_responsiveness_seconds": 0.02,
+        "library_500_fixture_insert_seconds": 0.02,
+        "library_1000_fixture_insert_seconds": 0.03,
+        "library_500_render_seconds": 0.3,
+        "library_1000_render_seconds": 0.4,
+        "library_render_seconds": 0.4,
+        "library_500_scroll_seconds": 7.5,
+        "library_1000_scroll_seconds": 7.5,
+        "library_scroll_seconds": 15.0,
+        "theme_switch_seconds": [0.1] * 20,
+        "theme_max_seconds": 0.1,
+        "search_fixture_results": 48,
+        "library_fixture_count": 1000,
+        "library_rows_after_prolonged_scroll": 1000,
+        "library_initial_cards": 20,
+        "library_500_initial_cards": 20,
+        "library_1000_initial_cards": 20,
+        "library_scroll_max_cards": 20,
+        "library_500_scroll_max_cards": 20,
+        "library_1000_scroll_max_cards": 20,
+        "library_scroll_steps": 500,
+        "library_500_scroll_steps": 250,
+        "library_1000_scroll_steps": 250,
+        "working_set_before_bytes": 121_000_000,
+        "working_set_after_bytes": 122_000_000,
+        "working_set_delta_bytes": 1_000_000,
+        "working_set_before_500_bytes": 120_000_000,
+        "working_set_after_500_bytes": 121_000_000,
+        "working_set_delta_500_bytes": 1_000_000,
+        "working_set_before_1000_bytes": 121_000_000,
+        "working_set_after_1000_bytes": 122_000_000,
+        "working_set_delta_1000_bytes": 1_000_000,
+        "player_fixture_duration_seconds": 30.0,
+    })
+    return report
+
+
+def test_windows_smoke_report_accepts_measured_target_compliant_metrics():
+    validate_report(_report(), "portable")
+
+
+def test_windows_smoke_report_rejects_empty_library_render_windows():
+    report = _report()
+    report["library_500_initial_cards"] = 0
+    with pytest.raises(ValueError, match="did not contain rendered cards"):
+        validate_report(report, "portable")
+
+
+def test_windows_smoke_report_rejects_theme_switch_over_500ms():
+    report = _report()
+    report["theme_switch_seconds"] = [0.1] * 19 + [0.501]
+    report["theme_max_seconds"] = 0.501
+    report["theme_target_under_500ms"] = True
+    with pytest.raises(ValueError, match="500ms"):
+        validate_report(report, "portable")
+
+
+def test_installed_smoke_requires_after_exit_activation_even_if_native_toast_is_unavailable():
+    report = _report()
+    report.update({
+        "installation_type": "installer",
+        "toast_activation_after_close_configured": True,
+        "native_toast_host_activation_simulated": True,
+        "native_toast_activation_update_dialog_routed": True,
+        "native_toast_status": "in-app-fallback",
+        "native_toast_fallback_window": True,
+    })
+    validate_report(report, "installer")
+
+    report["toast_activation_after_close_configured"] = False
+    with pytest.raises(ValueError, match="after-exit toast activator"):
+        validate_report(report, "installer")
+
+
+def test_windows_smoke_rejects_inconsistent_or_unbounded_working_set_growth():
+    report = _report()
+    report["working_set_delta_bytes"] += 1
+    with pytest.raises(ValueError, match="does not match"):
+        validate_report(report, "portable")
+
+    report = _report()
+    report["working_set_after_bytes"] = report["working_set_before_bytes"] - 1
+    report["working_set_delta_bytes"] = -1
+    report["working_set_after_1000_bytes"] = report["working_set_after_bytes"]
+    report["working_set_delta_1000_bytes"] = -1
+    validate_report(report, "portable")
+
+    report = _report()
+    report["working_set_after_bytes"] = (
+        report["working_set_before_bytes"] + 256 * 1024 * 1024 + 1
+    )
+    report["working_set_delta_bytes"] = (
+        report["working_set_after_bytes"] - report["working_set_before_bytes"]
+    )
+    with pytest.raises(ValueError, match="256 MiB"):
+        validate_report(report, "portable")

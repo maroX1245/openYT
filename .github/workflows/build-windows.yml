@@ -44,6 +44,45 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
 
+      - name: Verify native toast dependencies and license inputs
+        shell: pwsh
+        run: |
+          $pythonCheck = @'
+          import importlib
+          from importlib.metadata import metadata, version
+
+          packages = {
+              "windows-toasts": "Apache-2.0",
+              "winrt-runtime": "MIT",
+              "winrt-Windows.UI.Notifications": "MIT",
+              "typing_extensions": "PSF-2.0",
+          }
+          for name, expected_license in packages.items():
+              actual_license = metadata(name).get("License-Expression")
+              if actual_license != expected_license:
+                  raise SystemExit(f"{name} license mismatch: expected {expected_license}, got {actual_license!r}")
+              print(f"{name}=={version(name)} ({actual_license})")
+
+          for module in (
+              "windows_toasts", "windows_toasts.register_hkey_aumid",
+              "winrt.windows.data.xml.dom", "winrt.windows.foundation",
+              "winrt.windows.foundation.collections", "winrt.windows.storage.streams",
+              "winrt.windows.ui.notifications",
+          ):
+              importlib.import_module(module)
+              print(f"Imported {module}")
+          '@
+          $pythonCheck | python -
+          if ($LASTEXITCODE -ne 0) { throw "The native toast/WinRT dependency check failed." }
+          foreach ($name in @(
+            "Windows-Toasts-LICENSE.txt", "WinRT-LICENSE.txt", "typing_extensions-LICENSE.txt"
+          )) {
+            if (-not (Test-Path (Join-Path "licenses" $name) -PathType Leaf)) {
+              throw "Required notification dependency license is missing: licenses/$name"
+            }
+          }
+          Write-Host "Verified native toast dependencies and all three license texts."
+
       - name: Validate and export application version
         id: version
         shell: pwsh
@@ -173,14 +212,17 @@ jobs:
           $licenseFiles = @(Get-ChildItem -Path "dist\TubeDesk\licenses" -Recurse -File)
           if ($licenseFiles.Count -lt 1) { throw "No third-party license files were packaged." }
 
-      - name: Run packaged Windows integration smoke test
+      - name: Run packaged portable Windows GUI and performance smoke test
         shell: pwsh
         run: |
-          $smokeData = Join-Path $env:RUNNER_TEMP "TubeDesk-smoke-data"
-          $reportPath = Join-Path $env:RUNNER_TEMP "TubeDesk-smoke-report.json"
+          $smokeData = Join-Path $env:RUNNER_TEMP "TubeDesk-portable-smoke-data"
+          $reportPath = Join-Path $env:RUNNER_TEMP "TubeDesk-portable-smoke-report.json"
           Remove-Item -Path @($smokeData, $reportPath) -Recurse -Force -ErrorAction SilentlyContinue
           $env:TUBEDESK_DATA_DIR = $smokeData
           $env:TUBEDESK_SMOKE_REPORT = $reportPath
+          $env:TUBEDESK_EXPECT_INSTALL_TYPE = "portable"
+          $env:TUBEDESK_SMOKE_SCROLL_SECONDS = "15"
+          $env:TUBEDESK_SMOKE_NATIVE_TOAST = "0"
           $exe = (Resolve-Path "dist\TubeDesk\TubeDesk.exe").Path
           $process = Start-Process -FilePath $exe -ArgumentList @("--ci-smoke-test") `
             -WorkingDirectory (Split-Path $exe -Parent) -PassThru
@@ -188,26 +230,22 @@ jobs:
             Wait-Process -Id $process.Id -Timeout 120 -ErrorAction Stop
           } catch {
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-            throw "TubeDesk.exe smoke test did not exit within 120 seconds: $_"
+            throw "Portable TubeDesk.exe smoke test did not exit within 120 seconds: $_"
           }
           $process.Refresh()
           if (-not (Test-Path $reportPath -PathType Leaf)) {
-            throw "TubeDesk.exe did not write its smoke-test report (exit $($process.ExitCode))."
+            throw "Portable TubeDesk.exe did not write its smoke report (exit $($process.ExitCode))."
           }
+          if ($process.ExitCode -ne 0) { throw "Portable packaged Windows smoke failed (exit $($process.ExitCode))." }
+          python scripts/verify_windows_smoke.py --report $reportPath --expected-install-type portable
+          if ($LASTEXITCODE -ne 0) { throw "Portable Windows smoke report validation failed." }
           $smoke = Get-Content $reportPath -Raw | ConvertFrom-Json
-          $smoke | ConvertTo-Json -Depth 5 | Write-Host
-          if ($process.ExitCode -ne 0) { throw "Packaged Windows smoke test failed (exit $($process.ExitCode))." }
-          foreach ($property in @(
-            "startup", "libmpv_dll_loaded", "embedded_player_initialized", "theme_dark",
-            "theme_light", "url_parsing", "invalid_input_rejected", "library_favorites_persisted",
-            "queue_persistence", "settings_persisted", "clean_shutdown", "settings_saved_on_shutdown"
-          )) {
-            if ($smoke.$property -ne $true) { throw "Windows smoke test did not confirm $property." }
-          }
           foreach ($name in @("ffmpeg.exe", "ffprobe.exe")) {
             $version = $smoke.ffmpeg_versions.PSObject.Properties[$name].Value
-            if (-not $version) { throw "Windows smoke test did not confirm $name." }
+            if (-not $version) { throw "Portable smoke did not confirm $name." }
           }
+          "## Packaged portable Windows smoke metrics" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Get-Content $reportPath -Raw | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
       - name: Create portable ZIP
         shell: pwsh
@@ -230,6 +268,155 @@ jobs:
           if (-not (Test-Path $installer)) { throw "Installer was not created: $installer" }
           Write-Host "Created $installer"
 
+      - name: Install and smoke-test the installed Windows build
+        shell: pwsh
+        run: |
+          $installer = (Resolve-Path ('dist\installer\TubeDesk-Setup-{0}-win64.exe' -f $env:APP_VERSION)).Path
+          $installRoot = Join-Path $env:RUNNER_TEMP "TubeDesk-Installed-Smoke"
+          $preservationData = Join-Path $env:RUNNER_TEMP "TubeDesk-installed-upgrade-data"
+          $smokeData = Join-Path $env:RUNNER_TEMP "TubeDesk-installed-smoke-data"
+          $reportPath = Join-Path $env:RUNNER_TEMP "TubeDesk-installed-smoke-report.json"
+          $seedReport = Join-Path $env:RUNNER_TEMP "TubeDesk-v1.1-to-v1.2-seed.json"
+          $upgradeReport = Join-Path $env:RUNNER_TEMP "TubeDesk-v1.1-to-v1.2-preservation.json"
+          Remove-Item -Path @($installRoot, $preservationData, $smokeData, $reportPath, $seedReport, $upgradeReport) `
+            -Recurse -Force -ErrorAction SilentlyContinue
+
+          # Use the official, immutable v1.1.0 installer as the installed upgrade base.
+          $legacyInstaller = Join-Path $env:RUNNER_TEMP "TubeDesk-Setup-1.1.0-win64.exe"
+          $legacyUrl = "https://github.com/maroX1245/openYT/releases/download/v1.1.0/TubeDesk-Setup-1.1.0-win64.exe"
+          Invoke-WebRequest -Uri $legacyUrl -OutFile $legacyInstaller -MaximumRedirection 5
+          $legacyDigest = (Get-FileHash -Path $legacyInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedLegacyDigest = "446b1fb9b61a8ae72a0c64ba95c45ae4e4c7c2800ab5ef8bfa77623210020444"
+          if ($legacyDigest -ne $expectedLegacyDigest) {
+            throw "Official v1.1.0 installer digest mismatch: $legacyDigest"
+          }
+          $legacySetup = Start-Process -FilePath $legacyInstaller -ArgumentList @(
+            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/DIR=$installRoot"
+          ) -Wait -PassThru
+          if ($legacySetup.ExitCode -ne 0) {
+            throw "Official v1.1.0 base install failed with exit code $($legacySetup.ExitCode)."
+          }
+
+          # Seed a separate isolated runner data directory with settings and Library
+          # values supported by v1.1.0, then check that v1.2.0 Inno preserves them.
+          $env:TUBEDESK_DATA_DIR = $preservationData
+          python -m scripts.verify_windows_update --seed-preserved-data --report $seedReport
+          if ($LASTEXITCODE -ne 0) { throw "Could not seed installer-update preservation data." }
+          $legacyConfig = Get-Content (Join-Path $preservationData "config.json") -Raw | ConvertFrom-Json
+          if ($legacyConfig.PSObject.Properties.Name -contains "auto_check_updates") {
+            throw "The v1.1.0 preservation fixture unexpectedly contains a v1.2-only setting."
+          }
+          $configPath = Join-Path $preservationData "config.json"
+          $historyPath = Join-Path $preservationData "history.json"
+          $configHashBefore = (Get-FileHash -Path $configPath -Algorithm SHA256).Hash
+          $historyHashBefore = (Get-FileHash -Path $historyPath -Algorithm SHA256).Hash
+
+          $setup = Start-Process -FilePath $installer -ArgumentList @(
+            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/DIR=$installRoot"
+          ) -Wait -PassThru
+          if ($setup.ExitCode -ne 0) {
+            throw "Silent v1.1.0-to-$env:APP_VERSION Inno upgrade failed with exit code $($setup.ExitCode)."
+          }
+          $configHashAfter = (Get-FileHash -Path $configPath -Algorithm SHA256).Hash
+          $historyHashAfter = (Get-FileHash -Path $historyPath -Algorithm SHA256).Hash
+          if ($configHashBefore -ne $configHashAfter -or $historyHashBefore -ne $historyHashAfter) {
+            throw "The v1.1.0-to-$env:APP_VERSION installer upgrade changed or removed settings/Library data."
+          }
+          python -m scripts.verify_windows_update --verify-preserved-data --report $upgradeReport
+          if ($LASTEXITCODE -ne 0) { throw "Settings/Library data did not survive the v1.1.0-to-$env:APP_VERSION upgrade." }
+          "## v1.1.0 to $env:APP_VERSION installer upgrade preservation" | Out-File `
+            -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Get-Content $upgradeReport -Raw | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+          $exe = Join-Path $installRoot "TubeDesk.exe"
+          if (-not (Test-Path $exe -PathType Leaf)) { throw "Installed TubeDesk.exe is missing." }
+          if (-not (Test-Path (Join-Path $installRoot "tubedesk-installed.marker") -PathType Leaf)) {
+            throw "The installed build marker was not installed next to TubeDesk.exe."
+          }
+          $env:TUBEDESK_DATA_DIR = $smokeData
+          $env:TUBEDESK_SMOKE_REPORT = $reportPath
+          $env:TUBEDESK_EXPECT_INSTALL_TYPE = "installer"
+          $env:TUBEDESK_SMOKE_SCROLL_SECONDS = "15"
+          $env:TUBEDESK_SMOKE_NATIVE_TOAST = "1"
+          $process = Start-Process -FilePath $exe -ArgumentList @("--ci-smoke-test") `
+            -WorkingDirectory $installRoot -PassThru
+          try {
+            Wait-Process -Id $process.Id -Timeout 120 -ErrorAction Stop
+          } catch {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            throw "Installed TubeDesk.exe smoke test did not exit within 120 seconds: $_"
+          }
+          $process.Refresh()
+          if (-not (Test-Path $reportPath -PathType Leaf)) {
+            throw "Installed TubeDesk.exe did not write its smoke report (exit $($process.ExitCode))."
+          }
+          if ($process.ExitCode -ne 0) { throw "Installed packaged Windows smoke failed (exit $($process.ExitCode))." }
+          python scripts/verify_windows_smoke.py --report $reportPath --expected-install-type installer
+          if ($LASTEXITCODE -ne 0) { throw "Installed Windows smoke report validation failed." }
+          "## Packaged installed Windows smoke metrics" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Get-Content $reportPath -Raw | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: Test loopback updater, installer update, portable staging, and data preservation
+        shell: pwsh
+        run: |
+          $installer = (Resolve-Path ('dist\installer\TubeDesk-Setup-{0}-win64.exe' -f $env:APP_VERSION)).Path
+          $portable = (Resolve-Path ('dist\artifacts\TubeDesk-{0}-win64-portable.zip' -f $env:APP_VERSION)).Path
+          $installRoot = Join-Path $env:RUNNER_TEMP "TubeDesk-Installed-Smoke"
+          $exe = Join-Path $installRoot "TubeDesk.exe"
+          $smokeData = Join-Path $env:RUNNER_TEMP "TubeDesk-installed-smoke-data"
+          $updateReport = Join-Path $env:RUNNER_TEMP "TubeDesk-local-update-report.json"
+          $preservationReport = Join-Path $env:RUNNER_TEMP "TubeDesk-user-data-preservation.json"
+          $env:TUBEDESK_DATA_DIR = $smokeData
+          python -m scripts.verify_windows_update --installer $installer --portable $portable --report $updateReport
+          if ($LASTEXITCODE -ne 0) { throw "Loopback update verification failed." }
+          $update = Get-Content $updateReport -Raw | ConvertFrom-Json
+          if (-not $update.installer_downloaded_and_verified -or -not $update.portable_downloaded_and_verified -or
+              -not $update.portable_staged -or -not $update.checksum_failure_rejected_and_cleaned -or
+              -not $update.cancellation_honored_and_cleaned -or -not $update.interrupted_response_rejected_and_cleaned) {
+            throw "The local update-feed test did not pass every download and staging check."
+          }
+          $configPath = Join-Path $smokeData "config.json"
+          $historyPath = Join-Path $smokeData "history.json"
+          if (-not (Test-Path $configPath -PathType Leaf) -or -not (Test-Path $historyPath -PathType Leaf)) {
+            throw "The installed smoke did not leave settings and Library data for update-preservation testing."
+          }
+          $configHashBefore = (Get-FileHash -Path $configPath -Algorithm SHA256).Hash
+          $historyHashBefore = (Get-FileHash -Path $historyPath -Algorithm SHA256).Hash
+          $downloadedInstaller = (Resolve-Path $update.installer_path_for_update_test).Path
+          $setup = Start-Process -FilePath $downloadedInstaller -ArgumentList @(
+            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/DIR=$installRoot"
+          ) -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Verified loopback update installer failed with exit code $($setup.ExitCode)." }
+          if (-not (Test-Path $exe -PathType Leaf)) { throw "TubeDesk.exe is missing after the installer update." }
+          $configHashAfter = (Get-FileHash -Path $configPath -Algorithm SHA256).Hash
+          $historyHashAfter = (Get-FileHash -Path $historyPath -Algorithm SHA256).Hash
+          if ($configHashBefore -ne $configHashAfter -or $historyHashBefore -ne $historyHashAfter) {
+            throw "Installer update changed or removed the user's settings or Library data."
+          }
+          python -m scripts.verify_windows_update --verify-preserved-data --report $preservationReport
+          if ($LASTEXITCODE -ne 0) { throw "Settings/Library data did not survive the installer update." }
+          "## Loopback updater and installer update verification" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Get-Content $updateReport -Raw | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          Get-Content $preservationReport -Raw | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: Verify toast identity is removed during uninstall
+        shell: pwsh
+        run: |
+          $aumidKey = "HKCU:\Software\Classes\AppUserModelId\TubeDesk.Desktop"
+          if (-not (Test-Path $aumidKey)) { throw "Installed TubeDesk did not persist its per-user AUMID." }
+          $activator = (Get-ItemProperty -Path $aumidKey -Name CustomActivator).CustomActivator
+          if (-not $activator) { throw "Installed TubeDesk did not register its toast activator CLSID." }
+          $clsidKey = "HKCU:\Software\Classes\CLSID\$activator"
+          if (-not (Test-Path $clsidKey)) { throw "Installed TubeDesk did not register its COM activator." }
+          $uninstaller = Join-Path $env:RUNNER_TEMP "TubeDesk-Installed-Smoke\unins000.exe"
+          if (-not (Test-Path $uninstaller -PathType Leaf)) { throw "The installed uninstaller is missing." }
+          $result = Start-Process -FilePath $uninstaller -ArgumentList @(
+            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+          ) -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($result.ExitCode)." }
+          if (Test-Path $aumidKey) { throw "TubeDesk's per-user AUMID was left behind after uninstall." }
+          if (Test-Path $clsidKey) { throw "TubeDesk's COM activator was left behind after uninstall." }
+
       - name: Verify Windows release artifacts
         shell: pwsh
         run: |
@@ -237,6 +424,18 @@ jobs:
           $installer = "dist\installer\TubeDesk-Setup-$env:APP_VERSION-win64.exe"
           python scripts/verify_release_assets.py --portable $portable --installer $installer
           if ($LASTEXITCODE -ne 0) { throw "Release artifact verification failed with exit code $LASTEXITCODE." }
+
+      - name: Upload Windows packaged smoke reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke-reports
+          path: |
+            ${{ runner.temp }}/TubeDesk-*-smoke-report.json
+            ${{ runner.temp }}/TubeDesk-local-update-report.json
+            ${{ runner.temp }}/TubeDesk-user-data-preservation.json
+            ${{ runner.temp }}/TubeDesk-v1.1-to-v1.2-preservation.json
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload portable ZIP artifact
         uses: actions/upload-artifact@v4

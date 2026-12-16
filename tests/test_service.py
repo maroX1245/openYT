@@ -4,7 +4,6 @@ import yt_dlp
 
 from tubedesk import service
 
-
 VIDEO_ID = "abcdefghijk"
 
 
@@ -57,6 +56,7 @@ def test_base_options_do_not_enable_file_urls_and_keep_auth_local():
 
 
 def test_search_uses_flat_yt_dlp_results_without_network(monkeypatch):
+    service.clear_search_cache()
     calls = []
 
     class FakeYoutubeDL:
@@ -86,6 +86,8 @@ def test_search_uses_flat_yt_dlp_results_without_network(monkeypatch):
     assert results[0]["duration"] == 42
     assert calls[-1] == ("extract", "ytsearch24:fixture query", False)
     assert calls[0][1]["extract_flat"] == "in_playlist"
+    assert calls[0][1]["socket_timeout"] == 8
+    assert calls[0][1]["retries"] == 1
 
 
 def test_playlist_fetch_is_flat_and_limited(monkeypatch):

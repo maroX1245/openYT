@@ -20,6 +20,8 @@
 | **Personal library** | Keep played and downloaded items, filter by type or on-disk status, search, favorite, and open files. Audio and video downloads remain separate library entries. |
 | **Watch progress** | Save playback position periodically and mark an item watched at the end. |
 | **Appearance** | Switch dark/light mode and choose an accent color. Settings, download folder, concurrency, and playback preferences are persisted locally. |
+| **In-app updates** | Windows builds can check official GitHub Releases, verify published SHA-256 digests, and offer a confirmed installer launch or safe portable staging. |
+| **Diagnostics** | Export a small ZIP with runtime details and redacted rotating application logs; review it before sharing. |
 | **Windows integration** | Product metadata and icon, Start Menu shortcut, optional desktop shortcut, and a standard uninstaller. |
 
 ### Screenshots
@@ -45,9 +47,13 @@ No Python installation is required. The portable build includes the application 
 
 ### Windows installer
 
-Download `TubeDesk-Setup-*-win64.exe` from the Releases page and run it. The setup wizard lets you choose the installation directory, creates a Start Menu shortcut, and offers an optional desktop shortcut. Uninstalling removes the installed application and shortcuts. User settings and library data are kept in the user's app-data folder unless the user removes them separately.
+Download `TubeDesk-Setup-*-win64.exe` from the Releases page and run it. The setup wizard lets you choose the installation directory, creates a Start Menu shortcut, and offers an optional desktop shortcut. Uninstalling removes the installed application, shortcuts, and TubeDesk's per-user Windows notification identity/activator. User settings and library data are kept in the user's app-data folder unless the user removes them separately.
 
 > Builds are currently unsigned. Windows SmartScreen may show a first-run warning; verify the download source and release checksums before continuing.
+
+### In-app updates on Windows
+
+Open **Settings → About & updates** to check manually or change the daily automatic-check preference. Update checks retrieve release metadata from the official GitHub API; they do not upload your library, downloads, cookies, or media. TubeDesk shows the published SHA-256 digest before downloading and verifies the downloaded file before offering it for use. An installer is launched only after a separate confirmation. For portable builds, TubeDesk extracts a verified ZIP into a new folder under your user-data directory; it never replaces the running folder, so close the app and manually copy the staged files after backing up your current portable folder. Installed Windows builds may show a native update notification whose activation can reopen TubeDesk; Windows notification settings or policy may instead cause an in-app fallback. Source builds and non-Windows systems use the official release page instead of an in-app installer.
 
 ## Windows requirements
 
@@ -79,7 +85,7 @@ Use the Library filters for all items, favorites, video, audio, or files on disk
 
 ### Settings
 
-Settings include download folder, default video quality, concurrent downloads, subtitle language and opt-in subtitle downloads, autoplay, dark/light theme, accent color, and optional local YouTube cookie sources. Changes are stored locally.
+Settings include download folder, default video quality, concurrent downloads, subtitle language and opt-in subtitle downloads, autoplay, dark/light theme, accent color, optional local YouTube cookie sources, update checks, and diagnostic export. Changes are stored locally. Diagnostic archives contain a runtime summary and redacted application logs only; logs may still include error context or activity metadata, so inspect the archive before sharing it.
 
 ### Keyboard shortcuts
 
@@ -102,11 +108,11 @@ Settings include download folder, default video quality, concurrent downloads, s
 | MP4 merge, MP3 conversion, or subtitle conversion fails | Verify that `ffmpeg.exe` and `ffprobe.exe` are present in the installation's runtime directory. Official builds bundle them. |
 | The app will not start after extracting the portable ZIP | Extract the whole archive, not only the EXE. Keep `TubeDesk.exe`, `_internal`, and the bundled libraries together; try a folder your user account can write to. |
 | SmartScreen shows an unknown-publisher warning | Current builds are unsigned. Download only from the official repository/release and compare any published checksum. |
-| Where is my data? | `%APPDATA%\TubeDesk` on Windows: `config.json`, `history.json`, `queue.json`, `thumbnails\`, and playback cache. Downloads are saved separately to the configured download folder. |
+| Where is my data? | `%APPDATA%\TubeDesk` on Windows: `config.json`, `history.json`, `queue.json`, `update_state.json`, `logs\`, `thumbnails\`, and playback cache. Downloads are saved separately to the configured download folder. |
 
 ## Privacy and responsible use
 
-TubeDesk stores settings, library entries, queue metadata, thumbnails, and playback cache locally. If you opt into browser cookies or a `cookies.txt` path, yt-dlp reads that data locally to make the request you asked for; TubeDesk does not send cookies or personal download data to the TubeDesk repository or GitHub Actions. Never commit cookies, tokens, browser profiles, user settings, media files, or personal data to this project.
+TubeDesk stores settings, library entries, queue metadata, thumbnails, and playback cache locally. If you opt into browser cookies or a `cookies.txt` path, yt-dlp reads that data locally to make the request you asked for; TubeDesk does not send cookies or personal download data to the TubeDesk repository or GitHub Actions. Update checks request public release metadata from GitHub and do not include library or download data. Diagnostic export redacts common credential patterns but can retain technical error context or activity metadata; inspect the archive before sharing. Never commit cookies, tokens, browser profiles, user settings, media files, or personal data to this project.
 
 Only download media you own or have permission to save. Respect YouTube's Terms of Service, applicable copyright law, and creator rights. TubeDesk does not implement DRM circumvention or unauthorized access mechanisms.
 
@@ -164,8 +170,10 @@ main.py
        ├── DownloadsView ─ downloader.py (bounded workers, queue, pause/cancel/retry)
        ├── LibraryView ─── store.py (local history, favorites, watch progress)
        ├── SettingsView ── config.py (validated, atomic JSON persistence)
+       ├── UpdateManager ─ updater.py (GitHub release validation, digest checks, safe staging)
        └── PlayerBackend ─ player.py (embedded libmpv with external fallback)
 
+logging_setup.py ─────── rotating local logs and privacy-conscious diagnostics export
 scripts/fetch_deps.py ─ downloads/checksums/records mpv + FFmpeg build inputs
 TubeDesk.spec          ─ PyInstaller onedir application layout
 installer/TubeDesk.iss ─ Inno Setup x64 installer/uninstaller/shortcuts

@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.2.0"
 #endif
 
 #define AppName "TubeDesk"
@@ -41,10 +41,14 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 Source: "..\dist\TubeDesk\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "tubedesk-installed.marker"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\TubeDesk"; Filename: "{app}\TubeDesk.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\TubeDesk"; Filename: "{app}\TubeDesk.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\TubeDesk"; Filename: "{app}\TubeDesk.exe"; WorkingDir: "{app}"; AppUserModelID: "TubeDesk.Desktop"
+Name: "{autodesktop}\TubeDesk"; Filename: "{app}\TubeDesk.exe"; WorkingDir: "{app}"; AppUserModelID: "TubeDesk.Desktop"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\TubeDesk.exe"; Description: "Launch TubeDesk"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
+
+[UninstallRun]
+Filename: "{app}\TubeDesk.exe"; Parameters: "--unregister-toast-identity"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated skipifdoesntexist

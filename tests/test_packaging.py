@@ -443,10 +443,16 @@ def test_release_assets_and_license_inputs_are_declared():
     fetcher = (root / "scripts/fetch_deps.py").read_text(encoding="utf-8")
     workflow = (root / ".github/workflows/build-windows.yml").read_text(encoding="utf-8")
     installer = (root / "installer/TubeDesk.iss").read_text(encoding="utf-8")
+    requirements = (root / "requirements.txt").read_text(encoding="utf-8")
+    notices = (root / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
     assert "mpv-runtime" in spec and "mpv-2.dll" in spec
     assert "select_mpv_dev_asset" in fetcher and "mpv-dev" in fetcher
     assert "mpv-runtime" in workflow
     assert "Stage top-level notices and licenses" in workflow
+    assert "Verify native toast dependencies and license inputs" in workflow
+    assert "446b1fb9b61a8ae72a0c64ba95c45ae4e4c7c2800ab5ef8bfa77623210020444" in workflow
+    assert "--seed-preserved-data" in workflow
+    assert "python -m scripts.verify_windows_update" in workflow
     assert "ffmpeg.exe" in spec and "ffprobe.exe" in spec
     assert "THIRD_PARTY_NOTICES.md" in spec
     assert "actions/upload-artifact@v4" in workflow
@@ -456,3 +462,14 @@ def test_release_assets_and_license_inputs_are_declared():
     assert "actions/checkout@v4" in workflow
     assert "ArchitecturesAllowed=x64compatible" in installer
     assert "desktopicon" in installer
+    assert 'AppUserModelID: "TubeDesk.Desktop"' in installer
+    assert 'windows-toasts>=1.4.0,<2; sys_platform == "win32"' in requirements
+    assert 'collect_submodules("windows_toasts")' in spec
+    assert 'collect_submodules("winrt")' in spec
+    assert "from .updater import" in (root / "tubedesk/app.py").read_text(encoding="utf-8")
+    assert "from .notifications import" in (root / "tubedesk/ui.py").read_text(encoding="utf-8")
+    assert "Windows-Toasts" in notices and "PyWinRT" in notices
+    for license_name in (
+        "Windows-Toasts-LICENSE.txt", "WinRT-LICENSE.txt", "typing_extensions-LICENSE.txt",
+    ):
+        assert (root / "licenses" / license_name).is_file()

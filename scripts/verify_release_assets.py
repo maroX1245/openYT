@@ -12,6 +12,11 @@ EXPECTED_MPV_ASSETS = (
     "mpv-x86_64-20261210-git-afd386480c.7z",
     "mpv-dev-x86_64-20261210-git-afd386480c.7z",
 )
+REQUIRED_UPDATE_LICENSES = {
+    "licenses/windows-toasts-license.txt",
+    "licenses/winrt-license.txt",
+    "licenses/typing_extensions-license.txt",
+}
 
 
 def _require_nonempty_file(path: Path, label: str) -> int:
@@ -76,6 +81,12 @@ def _verify_portable_zip(path: Path) -> tuple[int, list[str]]:
             ]
             if not license_files:
                 raise RuntimeError("Portable ZIP is missing third-party license files.")
+            missing_update_licenses = REQUIRED_UPDATE_LICENSES - set(normalized)
+            if missing_update_licenses:
+                raise RuntimeError(
+                    "Portable ZIP is missing updater/notification dependency licenses: "
+                    + ", ".join(sorted(missing_update_licenses))
+                )
 
             manifest_info = by_name["dependency_sources.txt"][1]
             manifest = archive.read(manifest_info).decode("utf-8-sig")

@@ -77,6 +77,9 @@ hiddenimports = [
     "certifi",
 ]
 hiddenimports += collect_submodules("yt_dlp.extractor")
+# WinRT uses generated modules for native Windows toast notifications and callback activation.
+hiddenimports += collect_submodules("windows_toasts")
+hiddenimports += collect_submodules("winrt")
 
 version_file = os.path.join(ROOT, "installer", "version_info.txt")
 
