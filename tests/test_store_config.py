@@ -106,9 +106,16 @@ def test_theme_recolors_widget_tree_without_replacing_widgets():
     identities = (id(root), id(child), id(accent))
 
     theme.apply("light", "Blue")
-    changed = theme.recolor_widget_tree(root, old, theme.snapshot())
+    stats = {}
+    changed = theme.recolor_widget_tree(root, old, theme.snapshot(), stats=stats)
 
     assert changed >= 5
+    assert stats["widgets_visited"] == 3
+    assert stats["color_cget_calls"] == 3 * len(theme._COLOR_OPTIONS)
+    assert stats["configure_calls"] >= 2
+    assert stats["widget_classes"]["FakeWidget"]["widgets_visited"] == 3
+    assert stats["cget_seconds"] >= 0
+    assert stats["configure_seconds"] >= 0
     assert child.options["fg_color"] == theme.C.CARD
     assert child.options["text_color"] == theme.C.TEXT
     assert child.options["hover_color"] == theme.C.CARD_HOVER

@@ -16,6 +16,14 @@ _TRUE_FIELDS = (
     "library_virtualized",
     "theme_repeated_switches",
     "theme_target_under_500ms",
+    "theme_no_widget_reconstruction",
+    "theme_no_repeated_images",
+    "theme_no_network_or_thumbnail_fetches",
+    "theme_appearance_callbacks_stable",
+    "theme_image_cache_retained",
+    "theme_visible_change_verified",
+    "theme_main_thread_only",
+    "theme_player_active_on_all_scenarios",
     "dialogs_preserved_on_theme_switch",
     "in_app_update_fallback_rendered",
     "libmpv_dll_loaded",
@@ -58,13 +66,50 @@ def validate_report(report: dict, expected_install_type: str) -> None:
     _require(report["search_responsiveness_seconds"] < 1.0,
              "The mocked background Search fixture did not keep the UI responsive within one second.")
     timings = report.get("theme_switch_seconds")
-    _require(isinstance(timings, list) and len(timings) == 20,
-             "Windows smoke test did not record all 20 Dark/Light theme switches.")
+    _require(isinstance(timings, list) and len(timings) == 100,
+             "Windows smoke test did not record 20 theme switches for all five scenarios.")
     _require(all(isinstance(value, (int, float)) and value >= 0 for value in timings),
              "Windows smoke test reported an invalid theme timing.")
     _require(max(timings) < 0.5, f"Theme switch missed the 500ms target: {max(timings):.3f}s.")
     _require(report.get("theme_max_seconds") == max(timings),
              "Windows smoke theme maximum does not match the measured samples.")
+    _require(report.get("theme_first_dark_to_light_seconds") == timings[0],
+             "Windows smoke did not separately record the first Dark-to-Light switch.")
+    _require(report.get("theme_first_light_to_dark_seconds") == timings[1],
+             "Windows smoke did not separately record the first Light-to-Dark switch.")
+    details = report.get("theme_switch_details")
+    _require(isinstance(details, list) and len(details) == 100,
+             "Windows smoke did not preserve the per-switch timing breakdown.")
+    _require([item.get("visible_switch_seconds") for item in details] == timings,
+             "Windows smoke detailed theme timings do not match the acceptance samples.")
+    scenario_counts = report.get("theme_20_switches_per_scenario")
+    expected_scenarios = {
+        "search": 20, "library": 20, "downloads": 20,
+        "settings": 20, "embedded_player": 20,
+    }
+    _require(scenario_counts == expected_scenarios,
+             f"Theme benchmark did not complete 20 switches per scenario: {scenario_counts!r}.")
+    _require(details[0].get("page") == "search"
+             and details[0].get("from_mode") == "dark" and details[0].get("to_mode") == "light",
+             "The first measured theme switch was not Dark-to-Light on Search.")
+    _require(details[1].get("page") == "search"
+             and details[1].get("from_mode") == "light" and details[1].get("to_mode") == "dark",
+             "The second measured theme switch was not Light-to-Dark on Search.")
+    for item in details:
+        _require(item.get("tk_main_thread") is True,
+                 "A measured theme switch did not run on Tk's main thread.")
+        _require(item.get("player_media_active") is True,
+                 "The embedded player did not remain active during every theme scenario.")
+        _require(item.get("widgets_created") == 0 and item.get("widgets_destroyed") == 0,
+                 "A theme switch reconstructed widgets.")
+        _require(item.get("ctk_images_before") == item.get("ctk_images_after"),
+                 "A theme switch replaced a CTkImage instance.")
+        _require(item.get("appearance_callback_ids_stable") is True,
+                 "A theme switch replaced or duplicated an appearance callback.")
+        _require(not any((item.get("service_fetch_calls"), item.get("metadata_fetch_calls"),
+                          item.get("search_thumbnail_fetch_calls"),
+                          item.get("library_thumbnail_fetch_calls"))),
+                 "A theme switch initiated a network request or thumbnail fetch.")
 
     _require(report.get("search_fixture_results") == 48, "Search render fixture did not contain 48 results.")
     _require(report.get("library_fixture_count") == 1000,

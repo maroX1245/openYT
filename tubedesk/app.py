@@ -236,19 +236,64 @@ class TubeDeskApp(ctk.CTk):
     def apply_theme(self):
         """Recolor existing widgets in place, preserving views, playback, and dialogs."""
         started = time.perf_counter()
+        profile_enabled = bool(os.environ.get("TUBEDESK_SMOKE_REPORT"))
+        profile = {}
+
+        palette_started = time.perf_counter()
         previous = theme.snapshot()
         theme.apply(self.cfg.get("theme", "dark"), self.cfg.get("accent", "Red"))
         current = theme.snapshot()
-        ctk.set_appearance_mode("dark" if C.MODE == "dark" else "light")
+        if profile_enabled:
+            profile["palette_prepare_seconds"] = time.perf_counter() - palette_started
 
-        changed = theme.recolor_widget_tree(self, previous, current)
+        appearance_callback_count = 0
+        appearance_image_callback_count = 0
+        if profile_enabled:
+            tracker = getattr(ctk, "AppearanceModeTracker", None)
+            callbacks = tuple(getattr(tracker, "callback_list", ()) or ())
+            appearance_callback_count = len(callbacks)
+            appearance_image_callback_count = sum(
+                getattr(callback, "_theme_image_callback", None)
+                if hasattr(callback, "_theme_image_callback")
+                else isinstance(getattr(getattr(callback, "__self__", None), "_image", None), ctk.CTkImage)
+                for callback in callbacks
+            )
+        appearance_started = time.perf_counter()
+        ctk.set_appearance_mode("dark" if C.MODE == "dark" else "light")
+        if profile_enabled:
+            profile["customtk_appearance_seconds"] = time.perf_counter() - appearance_started
+            profile["appearance_callback_count"] = appearance_callback_count
+            profile["appearance_image_callback_count"] = appearance_image_callback_count
+
+        tree_stats = {} if profile_enabled else None
+        recolor_started = time.perf_counter()
+        changed = theme.recolor_widget_tree(self, previous, current, stats=tree_stats)
+        if profile_enabled:
+            profile["widget_tree_recolor_seconds"] = time.perf_counter() - recolor_started
+            profile["widget_tree"] = tree_stats
+
         # These containers have semantic roles that can be ambiguous in the
         # palette (for example, white may be both a card and text foreground).
+        shell_widget_times = {}
+        shell_started = time.perf_counter()
         self.configure(fg_color=C.BG)
+        shell_widget_times["root"] = time.perf_counter() - shell_started
+        shell_started = time.perf_counter()
         self.sidebar.configure(fg_color=C.SIDEBAR)
+        shell_widget_times["sidebar"] = time.perf_counter() - shell_started
+        shell_started = time.perf_counter()
         self.content.configure(fg_color=C.BG)
+        shell_widget_times["content"] = time.perf_counter() - shell_started
+        shell_started = time.perf_counter()
         self.playerbar.configure(fg_color=C.SIDEBAR)
-        for view in self._views.values():
+        shell_widget_times["playerbar"] = time.perf_counter() - shell_started
+        if profile_enabled:
+            profile["shell_configuration_seconds"] = sum(shell_widget_times.values())
+            profile["shell_widget_seconds"] = shell_widget_times
+
+        view_timings = {}
+        for name, view in self._views.items():
+            view_started = time.perf_counter()
             try:
                 view.configure(fg_color=C.BG)
                 scroll = getattr(view, "scroll", None)
@@ -259,32 +304,70 @@ class TubeDeskApp(ctk.CTk):
                     apply_view_theme()
             except Exception:
                 logger.debug("Could not recolor a view container", exc_info=True)
+            finally:
+                if profile_enabled:
+                    view_timings[name] = time.perf_counter() - view_started
+        if profile_enabled:
+            profile["view_apply_seconds"] = view_timings
 
         # Theater is a separate toplevel; keep it open and preserve mpv's canvas.
+        theater_started = time.perf_counter()
+        theater_tree_stats = {} if profile_enabled else None
         if self._theater is not None:
             try:
-                changed += theme.recolor_widget_tree(self._theater, previous, current)
+                changed += theme.recolor_widget_tree(
+                    self._theater, previous, current, stats=theater_tree_stats,
+                )
                 self._theater.configure(fg_color=C.BG)
                 if getattr(self, "_theater_bar", None) is not None:
                     self._theater_bar.configure(fg_color=C.SIDEBAR)
             except Exception:
                 logger.debug("Could not recolor the theater window", exc_info=True)
+        if profile_enabled:
+            profile["theater_recolor_seconds"] = time.perf_counter() - theater_started
+            profile["theater_widget_tree"] = theater_tree_stats
 
+        auxiliary_started = time.perf_counter()
         active_windows = []
+        auxiliary_tree_stats = []
         for window in self._theme_windows:
             try:
                 if window.winfo_exists():
-                    changed += theme.recolor_widget_tree(window, previous, current)
+                    window_stats = {} if profile_enabled else None
+                    changed += theme.recolor_widget_tree(
+                        window, previous, current, stats=window_stats,
+                    )
+                    if profile_enabled:
+                        auxiliary_tree_stats.append(window_stats)
                     window.configure(fg_color=C.BG)
                     active_windows.append(window)
             except Exception:
                 logger.debug("Could not recolor an auxiliary window", exc_info=True)
         self._theme_windows = active_windows
+        if profile_enabled:
+            profile["auxiliary_window_recolor_seconds"] = time.perf_counter() - auxiliary_started
+            profile["auxiliary_widget_trees"] = auxiliary_tree_stats
+
+        status_started = time.perf_counter()
         self._update_theme_btn()
+        theme_button_seconds = time.perf_counter() - status_started
+        status_started = time.perf_counter()
         self._mark_nav(getattr(self, "_current_view", "search"))
+        navigation_seconds = time.perf_counter() - status_started
+        status_started = time.perf_counter()
         self._refresh_status()
+        status_seconds = time.perf_counter() - status_started
+        elapsed = time.perf_counter() - started
+        if profile_enabled:
+            profile["theme_button_seconds"] = theme_button_seconds
+            profile["navigation_seconds"] = navigation_seconds
+            profile["status_refresh_seconds"] = status_seconds
+            profile["navigation_status_seconds"] = theme_button_seconds + navigation_seconds + status_seconds
+            profile["total_seconds"] = elapsed
+            profile["recolored_properties_including_auxiliary"] = changed
+        self._last_theme_profile = profile
         logger.info("Theme switch: mode=%s recolored_properties=%d elapsed=%.3fs",
-                    C.MODE, changed, time.perf_counter() - started)
+                    C.MODE, changed, elapsed)
 
     # ------------------------------------------------------------------ content
     def _build_content(self):
@@ -1555,6 +1638,51 @@ def _windows_working_set_bytes() -> int | None:
         return None
 
 
+def _smoke_widget_state(root) -> dict:
+    """Snapshot live Tk widget and CTkImage identities without changing them."""
+    widget_ids = set()
+    images = {}
+    stack = [root]
+    while stack:
+        widget = stack.pop()
+        widget_id = id(widget)
+        if widget_id in widget_ids:
+            continue
+        widget_ids.add(widget_id)
+        image = getattr(widget, "_image", None)
+        if isinstance(image, ctk.CTkImage):
+            images[id(image)] = image
+        try:
+            stack.extend(widget.winfo_children())
+        except Exception:  # noqa: BLE001, S110 - widgets may close while the smoke snapshot runs.
+            pass
+    return {
+        "widget_ids": widget_ids,
+        "image_ids": set(images),
+        "image_cache_entries": sum(
+            len(getattr(image, "_scaled_light_photo_images", {}))
+            + len(getattr(image, "_scaled_dark_photo_images", {}))
+            for image in images.values()
+        ),
+        "appearance_callbacks": len(
+            getattr(getattr(ctk, "AppearanceModeTracker", None), "callback_list", ()) or ()
+        ),
+        "appearance_callback_ids": frozenset(
+            id(callback) for callback in (
+                getattr(getattr(ctk, "AppearanceModeTracker", None), "callback_list", ()) or ()
+            )
+        ),
+    }
+
+
+def _smoke_pending_after_count(root) -> int | None:
+    """Count scheduled Tk timer callbacks without running or rescheduling them."""
+    try:
+        return len(root.tk.splitlist(root.tk.call("after", "info")))
+    except Exception:  # noqa: BLE001 - Tk can reject the query during shutdown.
+        return None
+
+
 def _run_ci_smoke_test() -> int:
     """Exercise the packaged Windows runtime with an isolated user-data directory."""
     report = {}
@@ -1710,42 +1838,458 @@ def _run_ci_smoke_test() -> int:
         report["downloads_queued_row_rendered"] = True
         search_identity = id(search)
         library_identity = id(library)
-        library_card_count = len(library._cards)
+        downloads_identity = id(downloads)
+        settings_identity = id(app._views["settings"])
+        search_result_ids = tuple(id(item) for item in search._results)
+        search_row_ids = tuple(id(row) for row in search._rows)
+        library_card_ids = tuple(id(card) for card in library._cards)
+        library_entry_ids = tuple(id(entry) for entry in library._shown_entries)
+        library_data_key = library._data_key
+        download_row_ids = {key: id(row) for key, row in downloads._rows.items()}
+        player_backend = app.player
+        player_mpv_instance = getattr(app.player, "_player", None)
+        # Keep the deterministic smoke fixtures image-stable: every card/row
+        # already owns its placeholder CTkImage, and no fixture has a video id.
+        # This prevents unrelated delayed thumbnail callbacks from racing the
+        # theme measurement while still measuring all existing image callbacks.
+        for row in search._rows:
+            row._thumb_requested = True
+        for card in library._cards:
+            card._thumb_requested = True
+        player_bar = app.playerbar
+        video_canvas = app.video_canvas
+        if C.MODE != "dark":
+            raise RuntimeError(f"Theme smoke expected an initial Dark mode, got {C.MODE!r}.")
+
+        from . import library_view as library_module
+        from . import search_view as search_module
+
         theme_timings = []
-        for index in range(20):
-            mode = "light" if index % 2 == 0 else "dark"
-            accent = "Blue" if mode == "light" else "Red"
-            app.cfg["theme"] = mode
-            app.cfg["accent"] = accent
-            started = time.perf_counter()
-            app.apply_theme()
-            app.update_idletasks()
-            theme_timings.append(time.perf_counter() - started)
-            if app._views["search"] is not search or id(search) != search_identity:
-                raise RuntimeError("Theme switching replaced the Search view.")
-            if app.playerbar is not player_bar or app.video_canvas is not video_canvas:
-                raise RuntimeError("Theme switching replaced the player widgets.")
-            if len(search._results) != 48 or len(search._rows) > 12:
-                raise RuntimeError("Theme switching changed populated Search state or row bounds.")
-            if (app._views["library"] is not library or id(library) != library_identity
-                    or len(library._shown_entries) != 1000 or len(library._cards) != library_card_count):
-                raise RuntimeError("Theme switching changed the virtualized library state.")
-            for key in ("search", "library", "downloads", "settings"):
-                app.show_view(key)
+        theme_switch_details = []
+        image_profile = {"calls": 0, "seconds": 0.0, "cache_hits": 0, "cache_misses": 0}
+        network_profile = {"fetch": 0, "video_info": 0}
+        thumbnail_profile = {"search": 0, "library": 0}
+        library_refresh_profile = {"calls": 0, "seconds": 0.0}
+        downloads_rebuild_profile = {"calls": 0, "seconds": 0.0}
+        appearance_callback_profile = {
+            "calls": 0, "seconds": 0.0, "failures": 0,
+            "image_calls": 0, "image_seconds": 0.0, "by_widget_class": {},
+        }
+        appearance_callback_current = {
+            "calls": 0, "seconds": 0.0, "failures": 0,
+            "image_calls": 0, "image_seconds": 0.0, "by_widget_class": {},
+        }
+        appearance_tracker = ctk.AppearanceModeTracker
+        original_appearance_callbacks = tuple(appearance_tracker.callback_list)
+        original_create_scaled = ctk.CTkImage.create_scaled_photo_image
+        original_fetch = service.fetch
+        original_fetch_video_info = service.fetch_video_info
+        original_search_ensure = search_module.ensure_thumb
+        original_library_ensure = library_module.ensure_thumb
+        original_library_refresh = library.refresh
+        original_downloads_rebuild = downloads.rebuild
+
+        def empty_appearance_profile():
+            return {
+                "calls": 0, "seconds": 0.0, "failures": 0,
+                "image_calls": 0, "image_seconds": 0.0, "by_widget_class": {},
+            }
+
+        def make_measured_appearance_callback(callback):
+            owner = getattr(callback, "__self__", None)
+            widget_class = type(owner).__name__ if owner is not None else "<unbound>"
+            image_callback = isinstance(getattr(owner, "_image", None), ctk.CTkImage)
+
+            def measured_appearance_callback(mode):
+                started = time.perf_counter()
+                failed = False
+                try:
+                    return callback(mode)
+                except Exception:  # noqa: BLE001 - match CustomTkinter callback error isolation.
+                    failed = True
+                    return None
+                finally:
+                    elapsed = time.perf_counter() - started
+                    for target in (appearance_callback_profile, appearance_callback_current):
+                        target["calls"] += 1
+                        target["seconds"] += elapsed
+                        target["failures"] += int(failed)
+                        if image_callback:
+                            target["image_calls"] += 1
+                            target["image_seconds"] += elapsed
+                        class_stats = target["by_widget_class"].setdefault(
+                            widget_class, {"calls": 0, "seconds": 0.0, "image_calls": 0,
+                             "image_seconds": 0.0, "failures": 0},
+                        )
+                        class_stats["calls"] += 1
+                        class_stats["seconds"] += elapsed
+                        class_stats["failures"] += int(failed)
+                        if image_callback:
+                            class_stats["image_calls"] += 1
+                            class_stats["image_seconds"] += elapsed
+
+            measured_appearance_callback._theme_image_callback = image_callback
+            measured_appearance_callback._theme_widget_class = widget_class
+            return measured_appearance_callback
+
+        def measured_create_scaled(image, widget_scaling, appearance_mode):
+            scaled_size = image._get_scaled_size(widget_scaling)
+            if appearance_mode == "light":
+                cache = image._scaled_light_photo_images if image._light_image is not None else image._scaled_dark_photo_images
+            else:
+                cache = image._scaled_dark_photo_images if image._dark_image is not None else image._scaled_light_photo_images
+            cache_hit = scaled_size in cache
+            image_started = time.perf_counter()
+            try:
+                return original_create_scaled(image, widget_scaling, appearance_mode)
+            finally:
+                image_profile["calls"] += 1
+                image_profile["seconds"] += time.perf_counter() - image_started
+                image_profile["cache_hits"] += int(cache_hit)
+                image_profile["cache_misses"] += int(not cache_hit)
+
+        def counted_fetch(*args, **kwargs):
+            network_profile["fetch"] += 1
+            return original_fetch(*args, **kwargs)
+
+        def counted_fetch_video_info(*args, **kwargs):
+            network_profile["video_info"] += 1
+            return original_fetch_video_info(*args, **kwargs)
+
+        def counted_search_ensure(*args, **kwargs):
+            thumbnail_profile["search"] += 1
+            return original_search_ensure(*args, **kwargs)
+
+        def counted_library_ensure(*args, **kwargs):
+            thumbnail_profile["library"] += 1
+            return original_library_ensure(*args, **kwargs)
+
+        def counted_library_refresh(*args, **kwargs):
+            refresh_started = time.perf_counter()
+            try:
+                return original_library_refresh(*args, **kwargs)
+            finally:
+                library_refresh_profile["calls"] += 1
+                library_refresh_profile["seconds"] += time.perf_counter() - refresh_started
+
+        def counted_downloads_rebuild(*args, **kwargs):
+            rebuild_started = time.perf_counter()
+            try:
+                return original_downloads_rebuild(*args, **kwargs)
+            finally:
+                downloads_rebuild_profile["calls"] += 1
+                downloads_rebuild_profile["seconds"] += time.perf_counter() - rebuild_started
+
+        theme_pages = ("search", "library", "downloads", "settings", "embedded_player")
+        theme_cases = [("search", "light"), ("search", "dark")]
+        theme_cases.extend(("search", "light" if index % 2 == 0 else "dark") for index in range(18))
+        for page in theme_pages[1:]:
+            theme_cases.extend((page, "light" if index % 2 == 0 else "dark") for index in range(20))
+        page_switch_counts = {page: 0 for page in theme_pages}
+        page_timings = {page: [] for page in theme_pages}
+        appearance_tracker.callback_list[:] = [
+            make_measured_appearance_callback(callback)
+            for callback in original_appearance_callbacks
+        ]
+        ctk.CTkImage.create_scaled_photo_image = measured_create_scaled
+        library.refresh = counted_library_refresh
+        downloads.rebuild = counted_downloads_rebuild
+        service.fetch = counted_fetch
+        service.fetch_video_info = counted_fetch_video_info
+        search_module.ensure_thumb = counted_search_ensure
+        library_module.ensure_thumb = counted_library_ensure
+        try:
+            tk_thread_id = threading.get_ident()
+            for index, (page, mode) in enumerate(theme_cases):
+                visible_page = "search" if page == "embedded_player" else page
+                if getattr(app, "_current_view", None) != visible_page:
+                    app.show_view(visible_page)
+                    app.update_idletasks()
+                    app.update()
+
+                accent = "Blue" if mode == "light" else "Red"
+                from_mode = C.MODE
+                app.cfg["theme"] = mode
+                app.cfg["accent"] = accent
+                before = _smoke_widget_state(app)
+                image_calls_before = image_profile["calls"]
+                image_seconds_before = image_profile["seconds"]
+                image_hits_before = image_profile["cache_hits"]
+                image_misses_before = image_profile["cache_misses"]
+                fetches_before = dict(network_profile)
+                thumbnails_before = dict(thumbnail_profile)
+                library_refresh_calls_before = library_refresh_profile["calls"]
+                library_refresh_seconds_before = library_refresh_profile["seconds"]
+                downloads_rebuild_calls_before = downloads_rebuild_profile["calls"]
+                downloads_rebuild_seconds_before = downloads_rebuild_profile["seconds"]
+                appearance_callback_current = empty_appearance_profile()
+                pending_after_before = _smoke_pending_after_count(app)
+
+                switch_started = time.perf_counter()
+                app.apply_theme()
+                apply_seconds = time.perf_counter() - switch_started
+                idle_started = time.perf_counter()
                 app.update_idletasks()
-            if len(downloads._rows) != 1 or downloads._rows[download_fixture.id].task is not download_fixture:
-                raise RuntimeError("Theme switching lost the queued Downloads row.")
+                idle_seconds = time.perf_counter() - idle_started
+                event_started = time.perf_counter()
+                app.update()
+                event_seconds = time.perf_counter() - event_started
+                final_idle_started = time.perf_counter()
+                app.update_idletasks()
+                final_idle_seconds = time.perf_counter() - final_idle_started
+                visible_switch_seconds = time.perf_counter() - switch_started
+                pending_after_after = _smoke_pending_after_count(app)
+                after = _smoke_widget_state(app)
+                app_profile = dict(getattr(app, "_last_theme_profile", {}))
+                page_switch_counts[page] += 1
+                page_timings[page].append(visible_switch_seconds)
+                observed_theme_colors = {
+                    "root": app.cget("fg_color"),
+                    "sidebar": app.sidebar.cget("fg_color"),
+                    "content": app.content.cget("fg_color"),
+                    "playerbar": app.playerbar.cget("fg_color"),
+                }
+                expected_theme_colors = {
+                    "root": C.BG, "sidebar": C.SIDEBAR,
+                    "content": C.BG, "playerbar": C.SIDEBAR,
+                }
+                detail = {
+                    "index": index + 1,
+                    "page": page,
+                    "visible_page": visible_page,
+                    "from_mode": from_mode,
+                    "to_mode": mode,
+                    "apply_theme_seconds": apply_seconds,
+                    "idle_layout_render_seconds": idle_seconds,
+                    "pending_event_pump_seconds": event_seconds,
+                    "final_layout_flush_seconds": final_idle_seconds,
+                    "visible_switch_seconds": visible_switch_seconds,
+                    "pending_after_callbacks_before": pending_after_before,
+                    "pending_after_callbacks_after": pending_after_after,
+                    "tk_main_thread": threading.get_ident() == tk_thread_id,
+                    "ctk_appearance_mode": ctk.get_appearance_mode(),
+                    "visible_theme_colors": observed_theme_colors,
+                    "expected_theme_colors": expected_theme_colors,
+                    "widget_count_before": len(before["widget_ids"]),
+                    "widget_count_after": len(after["widget_ids"]),
+                    "widgets_created": len(after["widget_ids"] - before["widget_ids"]),
+                    "widgets_destroyed": len(before["widget_ids"] - after["widget_ids"]),
+                    "ctk_images_before": len(before["image_ids"]),
+                    "ctk_images_after": len(after["image_ids"]),
+                    "ctk_image_cache_entries_before": before["image_cache_entries"],
+                    "ctk_image_cache_entries_after": after["image_cache_entries"],
+                    "appearance_callbacks_before": before["appearance_callbacks"],
+                    "appearance_callbacks_after": after["appearance_callbacks"],
+                    "appearance_callback_ids_stable": (
+                        before["appearance_callback_ids"] == after["appearance_callback_ids"]
+                    ),
+                    "appearance_callback_calls": appearance_callback_current["calls"],
+                    "appearance_callback_seconds": appearance_callback_current["seconds"],
+                    "appearance_callback_failures": appearance_callback_current["failures"],
+                    "appearance_image_callback_calls": appearance_callback_current["image_calls"],
+                    "appearance_image_callback_seconds": appearance_callback_current["image_seconds"],
+                    "appearance_callback_by_widget_class": appearance_callback_current["by_widget_class"],
+                    "ctk_image_create_calls": image_profile["calls"] - image_calls_before,
+                    "ctk_image_create_seconds": image_profile["seconds"] - image_seconds_before,
+                    "ctk_image_cache_hits": image_profile["cache_hits"] - image_hits_before,
+                    "ctk_image_cache_misses": image_profile["cache_misses"] - image_misses_before,
+                    "search_rows": len(search._rows),
+                    "library_entries": len(library._shown_entries),
+                    "library_cards": len(library._cards),
+                    "library_refresh_calls": library_refresh_profile["calls"] - library_refresh_calls_before,
+                    "library_refresh_seconds": library_refresh_profile["seconds"] - library_refresh_seconds_before,
+                    "downloads_rows": len(downloads._rows),
+                    "downloads_rebuild_calls": downloads_rebuild_profile["calls"] - downloads_rebuild_calls_before,
+                    "downloads_rebuild_seconds": downloads_rebuild_profile["seconds"] - downloads_rebuild_seconds_before,
+                    "player_media_active": app.player._loaded_path == str(player_fixture),
+                    "player_canvas_mapped": bool(video_canvas.winfo_ismapped()),
+                    "service_fetch_calls": network_profile["fetch"] - fetches_before["fetch"],
+                    "metadata_fetch_calls": network_profile["video_info"] - fetches_before["video_info"],
+                    "search_thumbnail_fetch_calls": thumbnail_profile["search"] - thumbnails_before["search"],
+                    "library_thumbnail_fetch_calls": thumbnail_profile["library"] - thumbnails_before["library"],
+                    "theme_profile": app_profile,
+                }
+                theme_timings.append(visible_switch_seconds)
+                theme_switch_details.append(detail)
+                search_switch_timings = [
+                    item["visible_switch_seconds"] for item in theme_switch_details
+                    if item["page"] == "search"
+                ]
+                report["theme_switch_seconds"] = list(theme_timings)
+                report["theme_search_switch_seconds"] = search_switch_timings
+                report["theme_switch_details"] = list(theme_switch_details)
+                report["theme_first_dark_to_light_seconds"] = theme_switch_details[0]["visible_switch_seconds"]
+                if len(theme_switch_details) > 1:
+                    report["theme_first_light_to_dark_seconds"] = theme_switch_details[1]["visible_switch_seconds"]
+                report["theme_consecutive_search_switches"] = len(search_switch_timings)
+                report["theme_page_switch_counts"] = dict(page_switch_counts)
+                report["theme_page_max_seconds"] = {
+                    key: max(values, default=0.0) for key, values in page_timings.items()
+                }
+                report["theme_total_switches"] = len(theme_timings)
+                report["theme_max_seconds"] = max(theme_timings)
+
+                if C.MODE != mode:
+                    raise RuntimeError(f"Theme switch on {page} did not apply {mode} mode.")
+                if ctk.get_appearance_mode() != mode.capitalize():
+                    raise RuntimeError(f"CustomTkinter did not apply the visible {mode} appearance mode on {page}.")
+                if observed_theme_colors != expected_theme_colors:
+                    raise RuntimeError(f"The shell did not visibly adopt the {mode} palette on {page}: {observed_theme_colors}.")
+                if not detail["tk_main_thread"]:
+                    raise RuntimeError("Theme switching did not run on the Tk main thread.")
+                if before["widget_ids"] != after["widget_ids"]:
+                    raise RuntimeError(
+                        f"Theme switch on {page} created {detail['widgets_created']} and destroyed "
+                        f"{detail['widgets_destroyed']} widgets."
+                    )
+                if before["image_ids"] != after["image_ids"]:
+                    raise RuntimeError(f"Theme switch on {page} replaced CTkImage instances.")
+                if after["image_cache_entries"] < before["image_cache_entries"]:
+                    raise RuntimeError(f"Theme switch on {page} discarded cached CTkImage variants.")
+                if before["appearance_callbacks"] != after["appearance_callbacks"]:
+                    raise RuntimeError(f"Theme switch on {page} changed the appearance callback count.")
+                if not detail["appearance_callback_ids_stable"]:
+                    raise RuntimeError(f"Theme switch on {page} replaced or duplicated appearance callbacks.")
+                if appearance_callback_current["failures"]:
+                    raise RuntimeError(
+                        f"CustomTkinter appearance callbacks failed on {page}: "
+                        f"{appearance_callback_current['failures']} callbacks."
+                    )
+                if any((detail["service_fetch_calls"], detail["metadata_fetch_calls"],
+                        detail["search_thumbnail_fetch_calls"], detail["library_thumbnail_fetch_calls"])):
+                    raise RuntimeError(f"Theme switch on {page} initiated a network or thumbnail fetch: {detail}.")
+                if app._views["search"] is not search or id(search) != search_identity:
+                    raise RuntimeError("Theme switching replaced the Search view.")
+                if app._views["library"] is not library or id(library) != library_identity:
+                    raise RuntimeError("Theme switching replaced the Library view.")
+                if app._views["downloads"] is not downloads or id(downloads) != downloads_identity:
+                    raise RuntimeError("Theme switching replaced the Downloads view.")
+                if id(app._views["settings"]) != settings_identity:
+                    raise RuntimeError("Theme switching replaced the Settings view.")
+                if (app.playerbar is not player_bar or app.video_canvas is not video_canvas
+                        or app.player is not player_backend
+                        or getattr(app.player, "_player", None) is not player_mpv_instance):
+                    raise RuntimeError("Theme switching replaced or reinitialized the embedded Player.")
+                if not detail["player_media_active"]:
+                    raise RuntimeError("Theme switching changed the active Player media.")
+                if page == "embedded_player" and not detail["player_canvas_mapped"]:
+                    raise RuntimeError("The embedded Player canvas was not visible during its theme scenario.")
+                if (len(search._results) != 48 or len(search._rows) > 12
+                        or tuple(id(item) for item in search._results) != search_result_ids
+                        or tuple(id(row) for row in search._rows) != search_row_ids):
+                    raise RuntimeError("Theme switching changed populated Search state or row identities.")
+                if (len(library._shown_entries) != 1000
+                        or tuple(id(entry) for entry in library._shown_entries) != library_entry_ids
+                        or library._data_key != library_data_key
+                        or tuple(id(card) for card in library._cards) != library_card_ids):
+                    raise RuntimeError("Theme switching changed the virtualized Library data/cards/state.")
+                if detail["library_refresh_calls"]:
+                    raise RuntimeError("Theme switching unnecessarily refreshed/reloaded the Library.")
+                if {key: id(row) for key, row in downloads._rows.items()} != download_row_ids:
+                    raise RuntimeError("Theme switching destroyed/recreated Downloads rows.")
+                if len(downloads._rows) != 1 or downloads._rows[download_fixture.id].task is not download_fixture:
+                    raise RuntimeError("Theme switching lost the queued Downloads row.")
+
+                if app_profile.get("total_seconds", apply_seconds) > apply_seconds + 0.02:
+                    raise RuntimeError("Theme profile time exceeded its enclosing apply_theme measurement.")
+
+            ctk.CTkImage.create_scaled_photo_image = original_create_scaled
+            service.fetch = original_fetch
+            service.fetch_video_info = original_fetch_video_info
+            search_module.ensure_thumb = original_search_ensure
+            library_module.ensure_thumb = original_library_ensure
+            library.refresh = original_library_refresh
+            downloads.rebuild = original_downloads_rebuild
+        finally:
+            ctk.CTkImage.create_scaled_photo_image = original_create_scaled
+            service.fetch = original_fetch
+            service.fetch_video_info = original_fetch_video_info
+            search_module.ensure_thumb = original_search_ensure
+            library_module.ensure_thumb = original_library_ensure
+            library.refresh = original_library_refresh
+            downloads.rebuild = original_downloads_rebuild
+            appearance_tracker.callback_list[:] = original_appearance_callbacks
+
         theme_max_seconds = max(theme_timings, default=0)
+        report["theme_repeated_switches"] = all(
+            page_switch_counts[page] == 20 for page in theme_pages
+        ) and len(theme_timings) == 100
+        report["theme_target_under_500ms"] = bool(theme_timings) and theme_max_seconds < 0.5
+        report["theme_20_switches_per_scenario"] = dict(page_switch_counts)
+        report["theme_page_average_seconds"] = {
+            key: (sum(values) / len(values) if values else 0.0)
+            for key, values in page_timings.items()
+        }
+        report["theme_page_min_seconds"] = {
+            key: min(values, default=0.0) for key, values in page_timings.items()
+        }
+        report["theme_page_max_seconds"] = {
+            key: max(values, default=0.0) for key, values in page_timings.items()
+        }
+        report["theme_no_widget_reconstruction"] = all(
+            item["widgets_created"] == 0 and item["widgets_destroyed"] == 0
+            for item in theme_switch_details
+        )
+        report["theme_no_repeated_images"] = all(
+            item["ctk_images_before"] == item["ctk_images_after"] for item in theme_switch_details
+        )
+        report["theme_no_network_or_thumbnail_fetches"] = all(
+            not any((item["service_fetch_calls"], item["metadata_fetch_calls"],
+                     item["search_thumbnail_fetch_calls"], item["library_thumbnail_fetch_calls"]))
+            for item in theme_switch_details
+        )
+        report["theme_appearance_callbacks_stable"] = all(
+            item["appearance_callbacks_before"] == item["appearance_callbacks_after"]
+            and item["appearance_callback_ids_stable"]
+            and item["appearance_callback_failures"] == 0
+            for item in theme_switch_details
+        )
+        report["theme_image_cache_retained"] = all(
+            item["ctk_image_cache_entries_after"] >= item["ctk_image_cache_entries_before"]
+            for item in theme_switch_details
+        )
+        report["theme_visible_change_verified"] = all(
+            item["ctk_appearance_mode"] == item["to_mode"].capitalize()
+            and item["visible_theme_colors"] == item["expected_theme_colors"]
+            for item in theme_switch_details
+        )
+        report["theme_main_thread_only"] = all(
+            item["tk_main_thread"] for item in theme_switch_details
+        )
+        report["theme_player_active_on_all_scenarios"] = all(
+            item["player_media_active"] and item["player_canvas_mapped"]
+            for item in theme_switch_details
+        )
+        if not report["theme_repeated_switches"]:
+            raise RuntimeError(f"Expected 20 completed switches per theme scenario; got {page_switch_counts}.")
+        if not report["theme_no_widget_reconstruction"] or not report["theme_no_repeated_images"]:
+            raise RuntimeError("Theme switching recreated a widget or CTkImage instance.")
+        if not report["theme_no_network_or_thumbnail_fetches"]:
+            raise RuntimeError("Theme switching initiated a request or thumbnail fetch.")
+        if not report["theme_appearance_callbacks_stable"]:
+            raise RuntimeError("Theme switching changed or failed a CustomTkinter appearance callback.")
+        if not report["theme_image_cache_retained"]:
+            raise RuntimeError("Theme switching discarded a cached CTkImage variant.")
+        if not report["theme_visible_change_verified"] or not report["theme_main_thread_only"]:
+            raise RuntimeError("The visible theme change did not complete on the Tk main thread.")
+        if not report["theme_player_active_on_all_scenarios"]:
+            raise RuntimeError("The embedded Player canvas/media was not visible throughout the benchmark.")
         if theme_max_seconds >= 0.5:
-            raise RuntimeError(f"In-place theme switch missed the 500ms target: {theme_max_seconds:.3f}s")
+            slowest = max(theme_switch_details, key=lambda item: item["visible_switch_seconds"])
+            raise RuntimeError(
+                f"In-place theme switch on {slowest['page']} missed the 500ms target: "
+                f"{theme_max_seconds:.3f}s (apply={slowest['apply_theme_seconds']:.3f}s, "
+                f"idle={slowest['idle_layout_render_seconds']:.3f}s, "
+                f"events={slowest['pending_event_pump_seconds']:.3f}s)."
+            )
         if app.player._loaded_path != str(player_fixture):
             raise RuntimeError("Theme switching changed the active Player media.")
-        report["theme_repeated_switches"] = True
-        report["theme_switch_seconds"] = theme_timings
-        report["theme_max_seconds"] = theme_max_seconds
-        report["theme_target_under_500ms"] = True
         report["player_media_preserved_across_theme_switch"] = True
         report["search_rows_after_theme"] = len(search._rows)
+        report["theme_image_profile_total"] = image_profile
+        report["theme_appearance_callback_profile_total"] = appearance_callback_profile
+        report["theme_network_profile_total"] = network_profile
+        report["theme_thumbnail_profile_total"] = thumbnail_profile
         app.show_view("search")
 
         dialog = ui_helpers.confirm_dialog(app, "Theme smoke dialog", "Fixture only.", lambda: None)

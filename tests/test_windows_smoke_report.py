@@ -21,8 +21,14 @@ def _report():
         "library_500_scroll_seconds": 7.5,
         "library_1000_scroll_seconds": 7.5,
         "library_scroll_seconds": 15.0,
-        "theme_switch_seconds": [0.1] * 20,
+        "theme_switch_seconds": [0.1] * 100,
         "theme_max_seconds": 0.1,
+        "theme_first_dark_to_light_seconds": 0.1,
+        "theme_first_light_to_dark_seconds": 0.1,
+        "theme_20_switches_per_scenario": {
+            "search": 20, "library": 20, "downloads": 20,
+            "settings": 20, "embedded_player": 20,
+        },
         "search_fixture_results": 48,
         "library_fixture_count": 1000,
         "library_rows_after_prolonged_scroll": 1000,
@@ -46,6 +52,31 @@ def _report():
         "working_set_delta_1000_bytes": 1_000_000,
         "player_fixture_duration_seconds": 30.0,
     })
+    pages = ("search", "library", "downloads", "settings", "embedded_player")
+    current_mode = "dark"
+    details = []
+    for page in pages:
+        for _ in range(20):
+            next_mode = "light" if current_mode == "dark" else "dark"
+            details.append({
+                "page": page,
+                "from_mode": current_mode,
+                "to_mode": next_mode,
+                "visible_switch_seconds": 0.1,
+                "tk_main_thread": True,
+                "player_media_active": True,
+                "widgets_created": 0,
+                "widgets_destroyed": 0,
+                "ctk_images_before": 10,
+                "ctk_images_after": 10,
+                "appearance_callback_ids_stable": True,
+                "service_fetch_calls": 0,
+                "metadata_fetch_calls": 0,
+                "search_thumbnail_fetch_calls": 0,
+                "library_thumbnail_fetch_calls": 0,
+            })
+            current_mode = next_mode
+    report["theme_switch_details"] = details
     return report
 
 
@@ -62,7 +93,8 @@ def test_windows_smoke_report_rejects_empty_library_render_windows():
 
 def test_windows_smoke_report_rejects_theme_switch_over_500ms():
     report = _report()
-    report["theme_switch_seconds"] = [0.1] * 19 + [0.501]
+    report["theme_switch_seconds"] = [0.1] * 99 + [0.501]
+    report["theme_switch_details"][-1]["visible_switch_seconds"] = 0.501
     report["theme_max_seconds"] = 0.501
     report["theme_target_under_500ms"] = True
     with pytest.raises(ValueError, match="500ms"):

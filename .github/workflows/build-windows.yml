@@ -227,10 +227,10 @@ jobs:
           $process = Start-Process -FilePath $exe -ArgumentList @("--ci-smoke-test") `
             -WorkingDirectory (Split-Path $exe -Parent) -PassThru
           try {
-            Wait-Process -Id $process.Id -Timeout 120 -ErrorAction Stop
+            Wait-Process -Id $process.Id -Timeout 300 -ErrorAction Stop
           } catch {
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-            throw "Portable TubeDesk.exe smoke test did not exit within 120 seconds: $_"
+            throw "Portable TubeDesk.exe smoke test did not exit within 300 seconds: $_"
           }
           $process.Refresh()
           if (-not (Test-Path $reportPath -PathType Leaf)) {
@@ -356,10 +356,10 @@ jobs:
           $process = Start-Process -FilePath $exe -ArgumentList @("--ci-smoke-test") `
             -WorkingDirectory $installRoot -PassThru
           try {
-            Wait-Process -Id $process.Id -Timeout 120 -ErrorAction Stop
+            Wait-Process -Id $process.Id -Timeout 300 -ErrorAction Stop
           } catch {
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-            throw "Installed TubeDesk.exe smoke test did not exit within 120 seconds: $_"
+            throw "Installed TubeDesk.exe smoke test did not exit within 300 seconds: $_"
           }
           $process.Refresh()
           if (-not (Test-Path $reportPath -PathType Leaf)) {

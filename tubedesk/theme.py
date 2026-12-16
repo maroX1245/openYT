@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 try:
     import tkinter as tk
@@ -144,14 +145,8 @@ def _color_for(value, option: str, old: dict[str, str], new: dict[str, str]):
     return value
 
 
-def recolor_widget_tree(root, old: dict[str, str], new: dict[str, str]) -> int:
-    """Reconfigure known semantic color options without destroying any widgets.
-
-    CustomTkinter widgets accept creation-time color strings, so changing the
-    global palette alone does not recolor them. This bounded tree walk updates
-    those options in place. It intentionally leaves literal media/brand colors
-    (for example the black video surface and thumbnail duration badge) alone.
-    """
+def _recolor_widget_tree_fast(root, old: dict[str, str], new: dict[str, str]) -> int:
+    """Production traversal without profiling counters or timing overhead."""
     changed = 0
     stack = [root]
     while stack:
@@ -183,6 +178,123 @@ def recolor_widget_tree(root, old: dict[str, str], new: dict[str, str]) -> int:
         except (AttributeError, _TK_WIDGET_ERROR):
             children = ()
         stack.extend(children)
+    return changed
+
+
+def recolor_widget_tree(
+    root,
+    old: dict[str, str],
+    new: dict[str, str],
+    *,
+    stats: dict[str, object] | None = None,
+) -> int:
+    """Reconfigure known semantic color options without destroying any widgets.
+
+    CustomTkinter widgets accept creation-time color strings, so changing the
+    global palette alone does not recolor them. This bounded tree walk updates
+    those options in place. It intentionally leaves literal media/brand colors
+    (for example the black video surface and thumbnail duration badge) alone.
+
+    When ``stats`` is supplied, fill it with traversal and Tcl option-call counts
+    and timings for the packaged GUI smoke test. The production path uses the
+    original uninstrumented traversal.
+    """
+    if stats is None:
+        return _recolor_widget_tree_fast(root, old, new)
+
+    changed = 0
+    widgets_visited = 0
+    color_cget_calls = 0
+    unsupported_color_options = 0
+    configure_calls = 0
+    configure_failures = 0
+    widgets_reconfigured = 0
+    winfo_children_calls = 0
+    cget_seconds = 0.0
+    color_mapping_seconds = 0.0
+    configure_seconds = 0.0
+    child_lookup_seconds = 0.0
+    widget_classes = {}
+    stack = [root]
+    while stack:
+        widget = stack.pop()
+        widgets_visited += 1
+        widget_class = type(widget).__name__
+        class_stats = widget_classes.setdefault(widget_class, {
+            "widgets_visited": 0, "color_cget_calls": 0, "cget_seconds": 0.0,
+            "configure_calls": 0, "configure_seconds": 0.0,
+            "winfo_children_calls": 0, "child_lookup_seconds": 0.0,
+        })
+        class_stats["widgets_visited"] += 1
+        configure = getattr(widget, "configure", None)
+        cget = getattr(widget, "cget", None)
+        if callable(configure) and callable(cget):
+            updates = {}
+            for option in _COLOR_OPTIONS:
+                try:
+                    color_cget_calls += 1
+                    class_stats["color_cget_calls"] += 1
+                    cget_started = time.perf_counter()
+                    try:
+                        current = cget(option)
+                    finally:
+                        cget_elapsed = time.perf_counter() - cget_started
+                        cget_seconds += cget_elapsed
+                        class_stats["cget_seconds"] += cget_elapsed
+                    mapping_started = time.perf_counter()
+                    target = _color_for(current, option, old, new)
+                    color_mapping_seconds += time.perf_counter() - mapping_started
+                    if target != current:
+                        updates[option] = target
+                except (AttributeError, KeyError, _TK_WIDGET_ERROR, ValueError):
+                    unsupported_color_options += 1
+                    # CTk widgets reject color options that are not supported by
+                    # their particular widget class.
+                    continue
+            if updates:
+                configure_calls += 1
+                widgets_reconfigured += 1
+                configure_started = time.perf_counter()
+                try:
+                    configure(**updates)
+                    changed += len(updates)
+                except (_TK_WIDGET_ERROR, ValueError):
+                    configure_failures += 1
+                    # A widget may be closing or reject a stale option; continue
+                    # recoloring its siblings without masking unrelated errors.
+                    logger.debug("Could not recolor one widget", exc_info=True)
+                finally:
+                    configure_elapsed = time.perf_counter() - configure_started
+                    configure_seconds += configure_elapsed
+                    class_stats["configure_calls"] += 1
+                    class_stats["configure_seconds"] += configure_elapsed
+        winfo_children_calls += 1
+        class_stats["winfo_children_calls"] += 1
+        children_started = time.perf_counter()
+        try:
+            children = widget.winfo_children()
+        except (AttributeError, _TK_WIDGET_ERROR):
+            children = ()
+        finally:
+            children_elapsed = time.perf_counter() - children_started
+            child_lookup_seconds += children_elapsed
+            class_stats["child_lookup_seconds"] += children_elapsed
+        stack.extend(children)
+    stats.update({
+        "widgets_visited": widgets_visited,
+        "color_cget_calls": color_cget_calls,
+        "unsupported_color_options": unsupported_color_options,
+        "configure_calls": configure_calls,
+        "configure_failures": configure_failures,
+        "widgets_reconfigured": widgets_reconfigured,
+        "properties_reconfigured": changed,
+        "winfo_children_calls": winfo_children_calls,
+        "cget_seconds": cget_seconds,
+        "color_mapping_seconds": color_mapping_seconds,
+        "configure_seconds": configure_seconds,
+        "child_lookup_seconds": child_lookup_seconds,
+        "widget_classes": widget_classes,
+    })
     return changed
 
 
