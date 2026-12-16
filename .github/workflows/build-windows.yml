@@ -169,7 +169,19 @@ jobs:
           retention-days: 7
 
       - name: Run automated tests
-        run: python -m pytest -q
+        shell: pwsh
+        run: |
+          $pytestLog = Join-Path $env:RUNNER_TEMP "TubeDesk-pytest-results.txt"
+          python -m pytest -q --tb=short *> $pytestLog
+          $pytestExit = $LASTEXITCODE
+          Get-Content $pytestLog
+          if ($pytestExit -ne 0) {
+            $details = (Get-Content $pytestLog -Tail 50) -join "`n"
+            $escaped = $details.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            $escaped = $escaped.Replace(':', '%3A').Replace(',', '%2C')
+            Write-Output "::error title=Windows pytest details::$escaped"
+            throw "Windows pytest failed with exit code $pytestExit."
+          }
 
       - name: Build TubeDesk with PyInstaller
         run: python -m PyInstaller TubeDesk.spec --noconfirm --clean
