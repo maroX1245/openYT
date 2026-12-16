@@ -236,10 +236,25 @@ jobs:
           if (-not (Test-Path $reportPath -PathType Leaf)) {
             throw "Portable TubeDesk.exe did not write its smoke report (exit $($process.ExitCode))."
           }
-          if ($process.ExitCode -ne 0) { throw "Portable packaged Windows smoke failed (exit $($process.ExitCode))." }
+          $smokeReportRaw = Get-Content $reportPath -Raw
+          Write-Host "Portable packaged Windows smoke report:"
+          Write-Output $smokeReportRaw
+          if ($process.ExitCode -ne 0) {
+            $reportedError = $null
+            try {
+              $parsedSmokeReport = ConvertFrom-Json -InputObject $smokeReportRaw -ErrorAction Stop
+              $reportedError = $parsedSmokeReport.error
+            } catch {
+              Write-Warning "Could not parse the smoke report while reporting the nonzero exit: $_"
+            }
+            if ($reportedError) {
+              throw "Portable packaged Windows smoke failed (exit $($process.ExitCode)): $reportedError"
+            }
+            throw "Portable packaged Windows smoke failed (exit $($process.ExitCode))."
+          }
           python scripts/verify_windows_smoke.py --report $reportPath --expected-install-type portable
           if ($LASTEXITCODE -ne 0) { throw "Portable Windows smoke report validation failed." }
-          $smoke = Get-Content $reportPath -Raw | ConvertFrom-Json
+          $smoke = ConvertFrom-Json -InputObject $smokeReportRaw
           foreach ($name in @("ffmpeg.exe", "ffprobe.exe")) {
             $version = $smoke.ffmpeg_versions.PSObject.Properties[$name].Value
             if (-not $version) { throw "Portable smoke did not confirm $name." }
@@ -426,6 +441,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Release artifact verification failed with exit code $LASTEXITCODE." }
 
       - name: Upload Windows packaged smoke reports
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: windows-smoke-reports
@@ -434,7 +450,7 @@ jobs:
             ${{ runner.temp }}/TubeDesk-local-update-report.json
             ${{ runner.temp }}/TubeDesk-user-data-preservation.json
             ${{ runner.temp }}/TubeDesk-v1.1-to-v1.2-preservation.json
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
 
       - name: Upload portable ZIP artifact
