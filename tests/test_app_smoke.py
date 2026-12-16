@@ -36,6 +36,17 @@ def test_app_startup_mocked_search_theme_and_clean_shutdown(monkeypatch, tmp_pat
     except tkinter.TclError as exc:
         pytest.skip(f"No graphical Tk display is available: {exc}")
 
+    background_job_names = {}
+    original_submit_background = app.submit_background
+
+    def track_background_submission(fn, *args):
+        future = original_submit_background(fn, *args)
+        if future is not None:
+            background_job_names[id(future)] = getattr(fn, "__qualname__", repr(fn))
+        return future
+
+    app.submit_background = track_background_submission
+
     try:
         app.update_idletasks()
         assert app.title() == app_module.APP_TITLE
@@ -145,9 +156,18 @@ def test_app_startup_mocked_search_theme_and_clean_shutdown(monkeypatch, tmp_pat
         while not app._closing and time.monotonic() < shutdown_deadline:
             app.update()
             time.sleep(0.01)
+        pending_background_jobs = [
+            {
+                "name": background_job_names.get(id(future), "untracked"),
+                "done": future.done(),
+                "running": future.running(),
+            }
+            for future in tuple(app._background_pool._futures)
+        ]
         assert app._closing is True, (
             "Shutdown remained pending: "
             f"background_tasks={app._background_pool.pending_count}, "
+            f"pending_jobs={pending_background_jobs}, "
             f"active_downloads={app.manager.active_count()}, "
             f"close_requested={app._close_requested}, "
             f"search_enrichment_futures={len(search._enrich_futures)}"
