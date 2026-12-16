@@ -1,6 +1,8 @@
 """Validate performance and virtualization gates for the packaged Windows smoke report."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from scripts.verify_windows_smoke import _TRUE_FIELDS, summarize_theme_profile, validate_report
@@ -120,6 +122,11 @@ def test_theme_profile_summary_compacts_stage_and_widget_timings():
     assert summary["timings"]["color_cget_seconds"]["max_seconds"] == 0.02
     assert summary["slowest_widget_classes_by_cget_time"][0]["class"] == "CTkLabel"
     assert summary["slowest_appearance_callback_classes"][0]["class"] == "CTkLabel"
+    diagnostic = summary["diagnostic"]
+    assert diagnostic["switches"] == 100
+    assert diagnostic["stages_ms_avg_max"]["visible"]["max"] == 100
+    assert diagnostic["stages_ms_avg_max"]["tree"]["avg"] > 0
+    assert len(json.dumps(diagnostic, separators=(",", ":"))) < 3500
 
 
 def test_windows_smoke_report_rejects_empty_library_render_windows():

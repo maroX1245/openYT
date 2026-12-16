@@ -133,6 +133,82 @@ def summarize_theme_profile(report: dict) -> dict:
     top_callback_classes = sorted(
         callback_classes.items(), key=lambda pair: pair[1]["seconds"], reverse=True,
     )[:8]
+
+    def milliseconds(values: list[float]) -> dict[str, float]:
+        if not values:
+            return {"avg": 0.0, "max": 0.0}
+        return {
+            "avg": round(sum(values) * 1000 / len(values), 2),
+            "max": round(max(values) * 1000, 2),
+        }
+
+    stage_fields = {
+        "visible": "visible_switch_seconds",
+        "apply": "apply_theme_seconds",
+        "appearance": "appearance_update_seconds",
+        "callbacks": "appearance_callback_seconds",
+        "tree": "widget_tree_recolor_seconds",
+        "cget": "color_cget_seconds",
+        "mapping": "color_mapping_seconds",
+        "configure": "widget_configure_seconds",
+        "downloads": "downloads_rebuild_seconds",
+        "views": "view_callbacks_seconds",
+        "idle": "idle_layout_seconds",
+        "events": "pending_event_pump_seconds",
+        "flush": "final_layout_flush_seconds",
+    }
+    switch_count = max(len(details), 1)
+    widget_classes_for_annotation = dict(top_widget_classes[:4])
+    widget_classes_for_annotation.update(dict(top_configure_classes[:4]))
+    annotation_pages = {
+        page: {
+            alias: milliseconds(values_by_page[page][field])
+            for alias, field in stage_fields.items()
+            if alias in {"visible", "apply", "appearance", "tree", "idle", "events"}
+        }
+        for page in values_by_page
+    }
+    diagnostic = {
+        "error": report.get("error"),
+        "switches": len(details),
+        "first_d2l_ms": round(float(report.get("theme_first_dark_to_light_seconds") or 0) * 1000, 2),
+        "first_l2d_ms": round(float(report.get("theme_first_light_to_dark_seconds") or 0) * 1000, 2),
+        "max_visible_ms": round(float(report.get("theme_max_seconds") or 0) * 1000, 2),
+        "stages_ms_avg_max": {
+            alias: milliseconds(all_values[field]) for alias, field in stage_fields.items()
+        },
+        "scenarios_ms_avg_max": annotation_pages,
+        "widget_class_ms_per_switch": [
+            [
+                name,
+                round(metrics["cget_seconds"] * 1000 / switch_count, 2),
+                round(metrics["configure_seconds"] * 1000 / switch_count, 2),
+                round(metrics["color_cget_calls"] / switch_count, 1),
+                round(metrics["configure_calls"] / switch_count, 1),
+            ]
+            for name, metrics in widget_classes_for_annotation.items()
+        ],
+        "callback_class_ms_per_switch": [
+            [name, round(metrics["seconds"] * 1000 / switch_count, 2),
+             round(metrics["calls"] / switch_count, 1),
+             round(metrics["image_seconds"] * 1000 / switch_count, 2)]
+            for name, metrics in top_callback_classes[:4]
+        ],
+        "images": [
+            sum(int(item.get("ctk_image_create_calls", 0)) for item in details),
+            round(sum(float(item.get("ctk_image_create_seconds", 0)) for item in details) * 1000, 2),
+            sum(int(item.get("ctk_image_cache_hits", 0)) for item in details),
+            sum(int(item.get("ctk_image_cache_misses", 0)) for item in details),
+        ],
+        "library_refresh_calls": sum(int(item.get("library_refresh_calls", 0)) for item in details),
+        "downloads_rebuild_calls": sum(int(item.get("downloads_rebuild_calls", 0)) for item in details),
+        "fetches": [
+            sum(int(item.get("service_fetch_calls", 0)) for item in details),
+            sum(int(item.get("metadata_fetch_calls", 0)) for item in details),
+            sum(int(item.get("search_thumbnail_fetch_calls", 0)) for item in details),
+            sum(int(item.get("library_thumbnail_fetch_calls", 0)) for item in details),
+        ],
+    }
     return {
         "error": report.get("error"),
         "switch_count": len(details),
@@ -174,6 +250,7 @@ def summarize_theme_profile(report: dict) -> dict:
             "search": sum(int(item.get("search_thumbnail_fetch_calls", 0)) for item in details),
             "library": sum(int(item.get("library_thumbnail_fetch_calls", 0)) for item in details),
         },
+        "diagnostic": diagnostic,
     }
 
 

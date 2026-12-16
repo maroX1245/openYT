@@ -290,7 +290,8 @@ jobs:
           $summaryText | Add-Content -Path $env:GITHUB_STEP_SUMMARY
           $report = Get-Content $reportPath -Raw | ConvertFrom-Json
           if ($report.error -or $report.theme_max_seconds -ge 0.5) {
-            $summaryCompact = ($summaryText | ConvertFrom-Json) | ConvertTo-Json -Compress -Depth 10
+            $summaryObject = $summaryText | ConvertFrom-Json
+            $summaryCompact = $summaryObject.diagnostic | ConvertTo-Json -Compress -Depth 10
             $escaped = $summaryCompact.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
             $escaped = $escaped.Replace(':', '%3A').Replace(',', '%2C')
             Write-Output "::error file=.github/workflows/build-windows.yml,line=215,title=Portable theme profile::$escaped"
