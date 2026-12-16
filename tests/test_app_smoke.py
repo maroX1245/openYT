@@ -3,12 +3,13 @@ import threading
 import time
 
 import pytest
+from PIL import Image
 
 tkinter = pytest.importorskip("tkinter", reason="Tk is not installed in this Python environment")
 
 from tubedesk import app as app_module  # noqa: E402
 from tubedesk import config as config_module  # noqa: E402
-from tubedesk import search_view, service  # noqa: E402
+from tubedesk import library_view, search_view, service  # noqa: E402
 
 
 def test_app_startup_mocked_search_theme_and_clean_shutdown(monkeypatch, tmp_path):
@@ -25,6 +26,8 @@ def test_app_startup_mocked_search_theme_and_clean_shutdown(monkeypatch, tmp_pat
     monkeypatch.setattr(config_module, "load_config", load_config_without_auto_updates)
     monkeypatch.setattr(search_view, "ensure_thumb", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(search_view, "get_cached_thumb", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(search_view, "fit_thumb", lambda *_args, **_kwargs: Image.new("RGB", (1, 1)))
+    monkeypatch.setattr(library_view, "fit_thumb", lambda *_args, **_kwargs: Image.new("RGB", (1, 1)))
     monkeypatch.setattr(service, "fetch", lambda parsed, _cfg: [{
         "id": f"{index:011d}", "url": f"https://www.youtube.com/watch?v={index:011d}",
         "title": f"Mock result {index} for {parsed.get('query', 'video')}", "uploader": "Fixture",
@@ -37,6 +40,7 @@ def test_app_startup_mocked_search_theme_and_clean_shutdown(monkeypatch, tmp_pat
         pytest.skip(f"No graphical Tk display is available: {exc}")
 
     background_job_names = {}
+    release_shutdown_worker = threading.Event()
     original_submit_background = app.submit_background
 
     def track_background_submission(fn, *args):
@@ -150,8 +154,20 @@ def test_app_startup_mocked_search_theme_and_clean_shutdown(monkeypatch, tmp_pat
         assert app._context_index == 0
         assert app._current_entry["id"] == "first"
 
+        shutdown_worker_started = threading.Event()
+
+        def wait_for_shutdown_release():
+            shutdown_worker_started.set()
+            release_shutdown_worker.wait()
+
+        shutdown_future = app.submit_background(wait_for_shutdown_release)
+        assert shutdown_future is not None
+        assert shutdown_worker_started.wait(1), "shutdown probe did not start"
         app.update_idletasks()
         app._on_close()
+        assert app._close_requested is True
+        assert app._closing is False
+        release_shutdown_worker.set()
         shutdown_deadline = time.monotonic() + 4
         while not app._closing and time.monotonic() < shutdown_deadline:
             app.update()
@@ -176,6 +192,7 @@ def test_app_startup_mocked_search_theme_and_clean_shutdown(monkeypatch, tmp_pat
         assert saved["theme"] == "light"
         assert "x" in saved["window"] and "y" in saved["window"]
     finally:
+        release_shutdown_worker.set()
         try:
             if not getattr(app, "_closing", True):
                 app._begin_shutdown()
