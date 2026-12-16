@@ -139,6 +139,14 @@ def test_app_startup_mocked_search_theme_and_clean_shutdown(monkeypatch, tmp_pat
             assert len(library._shown_entries) == 500
             assert len(library._cards) == library_cards
 
+        settings = app._views["settings"]
+        assert "settings" in app._theme_deferred_recolors
+        assert settings.quality_menu.cget("fg_color") != app_module.C.ENTRY
+        app.show_view("settings")
+        app.update_idletasks()
+        assert "settings" not in app._theme_deferred_recolors
+        assert settings.quality_menu.cget("fg_color") == app_module.C.ENTRY
+
         entries = [
             {"id": "first", "video_id": "abcdefghijk", "url": "https://www.youtube.com/watch?v=abcdefghijk",
              "title": "First", "kind": "video"},

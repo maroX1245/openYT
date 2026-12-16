@@ -124,6 +124,82 @@ def test_theme_recolors_widget_tree_without_replacing_widgets():
     theme.apply("dark", "Red")
 
 
+def test_theme_skips_hidden_subtrees_until_they_are_shown():
+    class FakeWidget:
+        def __init__(self, **options):
+            self.options = dict(options)
+            self.children = []
+
+        def configure(self, **options):
+            self.options.update(options)
+
+        def cget(self, option):
+            return self.options[option]
+
+        def winfo_children(self):
+            return self.children
+
+    theme.apply("dark", "Red")
+    old = theme.snapshot()
+    root = FakeWidget(fg_color=theme.C.BG)
+    hidden = FakeWidget(fg_color=theme.C.CARD)
+    hidden_child = FakeWidget(text_color=theme.C.TEXT)
+    hidden.children.append(hidden_child)
+    root.children.append(hidden)
+
+    theme.apply("light", "Blue")
+    stats = {}
+    theme.recolor_widget_tree(
+        root, old, theme.snapshot(), skip_subtrees={id(hidden)}, stats=stats,
+    )
+
+    assert root.options["fg_color"] == theme.C.BG
+    assert hidden.options["fg_color"] == theme.DARK["CARD"]
+    assert hidden_child.options["text_color"] == theme.DARK["TEXT"]
+    assert stats["widgets_visited"] == 1
+    theme.apply("dark", "Red")
+
+
+def test_theme_caches_supported_customtkinter_color_options():
+    class FakeWidget:
+        __module__ = "customtkinter.tests"
+
+        def __init__(self, **options):
+            self.options = dict(options)
+            self.children = []
+            self.cget_calls = 0
+
+        def configure(self, **options):
+            self.options.update(options)
+
+        def cget(self, option):
+            self.cget_calls += 1
+            return self.options[option]
+
+        def winfo_children(self):
+            return self.children
+
+    theme._CUSTOMTK_COLOR_OPTIONS.pop(FakeWidget, None)
+    try:
+        theme.apply("dark", "Red")
+        old = theme.snapshot()
+        root = FakeWidget(fg_color=theme.C.BG, text_color=theme.C.TEXT)
+        child = FakeWidget(fg_color=theme.C.CARD, text_color=theme.C.TEXT)
+        root.children.append(child)
+
+        theme.apply("light", "Blue")
+        stats = {}
+        theme.recolor_widget_tree(root, old, theme.snapshot(), stats=stats)
+
+        assert root.options["fg_color"] == theme.C.BG
+        assert child.options["fg_color"] == theme.C.CARD
+        assert stats["color_cget_calls"] == len(theme._COLOR_OPTIONS) + 4
+        assert stats["unsupported_color_options"] == len(theme._COLOR_OPTIONS) - 2
+    finally:
+        theme._CUSTOMTK_COLOR_OPTIONS.pop(FakeWidget, None)
+        theme.apply("dark", "Red")
+
+
 def test_theme_appearance_redraws_are_batched_and_hidden_widgets_can_be_deferred():
     class FakeMisc:
         idle_calls = 0

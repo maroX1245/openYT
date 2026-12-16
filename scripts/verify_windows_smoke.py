@@ -24,6 +24,7 @@ _TRUE_FIELDS = (
     "theme_visible_change_verified",
     "theme_main_thread_only",
     "theme_deferred_redraws_flushed",
+    "theme_deferred_recolors_flushed",
     "theme_player_active_on_all_scenarios",
     "dialogs_preserved_on_theme_switch",
     "in_app_update_fallback_rendered",
