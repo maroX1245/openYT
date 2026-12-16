@@ -96,6 +96,7 @@ class TubeDeskApp(ctk.CTk):
         self._ui_lock = threading.Lock()
         self._ui_coalesced: dict[object, tuple] = {}
         self._theme_windows = []
+        self._theme_deferred_draws = {}
         self._closing = False
         self._close_requested = False
         self._close_prompt_open = False
@@ -246,10 +247,10 @@ class TubeDeskApp(ctk.CTk):
         if profile_enabled:
             profile["palette_prepare_seconds"] = time.perf_counter() - palette_started
 
+        tracker = getattr(ctk, "AppearanceModeTracker", None)
         appearance_callback_count = 0
         appearance_image_callback_count = 0
         if profile_enabled:
-            tracker = getattr(ctk, "AppearanceModeTracker", None)
             callbacks = tuple(getattr(tracker, "callback_list", ()) or ())
             appearance_callback_count = len(callbacks)
             appearance_image_callback_count = sum(
@@ -258,105 +259,129 @@ class TubeDeskApp(ctk.CTk):
                 else isinstance(getattr(getattr(callback, "__self__", None), "_image", None), ctk.CTkImage)
                 for callback in callbacks
             )
-        appearance_started = time.perf_counter()
-        ctk.set_appearance_mode("dark" if C.MODE == "dark" else "light")
-        if profile_enabled:
-            profile["customtk_appearance_seconds"] = time.perf_counter() - appearance_started
-            profile["appearance_callback_count"] = appearance_callback_count
-            profile["appearance_image_callback_count"] = appearance_image_callback_count
 
-        tree_stats = {} if profile_enabled else None
-        recolor_started = time.perf_counter()
-        changed = theme.recolor_widget_tree(self, previous, current, stats=tree_stats)
-        if profile_enabled:
-            profile["widget_tree_recolor_seconds"] = time.perf_counter() - recolor_started
-            profile["widget_tree"] = tree_stats
+        view_ids = {id(view): name for name, view in self._views.items()}
 
-        # These containers have semantic roles that can be ambiguous in the
-        # palette (for example, white may be both a card and text foreground).
-        shell_widget_times = {}
-        shell_started = time.perf_counter()
-        self.configure(fg_color=C.BG)
-        shell_widget_times["root"] = time.perf_counter() - shell_started
-        shell_started = time.perf_counter()
-        self.sidebar.configure(fg_color=C.SIDEBAR)
-        shell_widget_times["sidebar"] = time.perf_counter() - shell_started
-        shell_started = time.perf_counter()
-        self.content.configure(fg_color=C.BG)
-        shell_widget_times["content"] = time.perf_counter() - shell_started
-        shell_started = time.perf_counter()
-        self.playerbar.configure(fg_color=C.SIDEBAR)
-        shell_widget_times["playerbar"] = time.perf_counter() - shell_started
-        if profile_enabled:
-            profile["shell_configuration_seconds"] = sum(shell_widget_times.values())
-            profile["shell_widget_seconds"] = shell_widget_times
+        def hidden_view_for_widget(widget):
+            current_widget = widget
+            while current_widget is not None:
+                page = view_ids.get(id(current_widget))
+                if page is not None:
+                    return page if page != self._current_view else None
+                current_widget = getattr(current_widget, "master", None)
+            return None
 
-        view_timings = {}
-        for name, view in self._views.items():
-            view_started = time.perf_counter()
-            try:
-                view.configure(fg_color=C.BG)
-                scroll = getattr(view, "scroll", None)
-                if scroll is not None:
-                    scroll.configure(fg_color="transparent")
-                apply_view_theme = getattr(view, "apply_theme", None)
-                if callable(apply_view_theme):
-                    apply_view_theme()
-            except Exception:
-                logger.debug("Could not recolor a view container", exc_info=True)
-            finally:
-                if profile_enabled:
-                    view_timings[name] = time.perf_counter() - view_started
-        if profile_enabled:
-            profile["view_apply_seconds"] = view_timings
+        deferred_draws = {}
+        with theme.batch_appearance_redraws(
+            tracker, defer_redraw=hidden_view_for_widget, deferred_draws=deferred_draws,
+        ) as redraw_profile:
+            appearance_started = time.perf_counter()
+            ctk.set_appearance_mode("dark" if C.MODE == "dark" else "light")
+            if profile_enabled:
+                profile["customtk_appearance_seconds"] = time.perf_counter() - appearance_started
+                profile["appearance_callback_count"] = appearance_callback_count
+                profile["appearance_image_callback_count"] = appearance_image_callback_count
 
-        # Theater is a separate toplevel; keep it open and preserve mpv's canvas.
-        theater_started = time.perf_counter()
-        theater_tree_stats = {} if profile_enabled else None
-        if self._theater is not None:
-            try:
-                changed += theme.recolor_widget_tree(
-                    self._theater, previous, current, stats=theater_tree_stats,
-                )
-                self._theater.configure(fg_color=C.BG)
-                if getattr(self, "_theater_bar", None) is not None:
-                    self._theater_bar.configure(fg_color=C.SIDEBAR)
-            except Exception:
-                logger.debug("Could not recolor the theater window", exc_info=True)
-        if profile_enabled:
-            profile["theater_recolor_seconds"] = time.perf_counter() - theater_started
-            profile["theater_widget_tree"] = theater_tree_stats
+            tree_stats = {} if profile_enabled else None
+            recolor_started = time.perf_counter()
+            changed = theme.recolor_widget_tree(self, previous, current, stats=tree_stats)
+            if profile_enabled:
+                profile["widget_tree_recolor_seconds"] = time.perf_counter() - recolor_started
+                profile["widget_tree"] = tree_stats
 
-        auxiliary_started = time.perf_counter()
-        active_windows = []
-        auxiliary_tree_stats = []
-        for window in self._theme_windows:
-            try:
-                if window.winfo_exists():
-                    window_stats = {} if profile_enabled else None
-                    changed += theme.recolor_widget_tree(
-                        window, previous, current, stats=window_stats,
-                    )
+            # These shell containers are ambiguous in the light palette (white
+            # is shared by cards, the sidebar, and panels); retain their roles.
+            shell_widget_times = {}
+            shell_started = time.perf_counter()
+            self.configure(fg_color=C.BG)
+            shell_widget_times["root"] = time.perf_counter() - shell_started
+            shell_started = time.perf_counter()
+            self.sidebar.configure(fg_color=C.SIDEBAR)
+            shell_widget_times["sidebar"] = time.perf_counter() - shell_started
+            shell_started = time.perf_counter()
+            self.content.configure(fg_color=C.BG)
+            shell_widget_times["content"] = time.perf_counter() - shell_started
+            shell_started = time.perf_counter()
+            self.playerbar.configure(fg_color=C.SIDEBAR)
+            shell_widget_times["playerbar"] = time.perf_counter() - shell_started
+            if profile_enabled:
+                profile["shell_configuration_seconds"] = sum(shell_widget_times.values())
+                profile["shell_widget_seconds"] = shell_widget_times
+
+            view_timings = {}
+            for name, view in self._views.items():
+                view_started = time.perf_counter()
+                try:
+                    apply_view_theme = getattr(view, "apply_theme", None)
+                    if callable(apply_view_theme):
+                        apply_view_theme()
+                    else:
+                        view.configure(fg_color=C.BG)
+                except Exception:
+                    logger.debug("Could not recolor a view container", exc_info=True)
+                finally:
                     if profile_enabled:
-                        auxiliary_tree_stats.append(window_stats)
-                    window.configure(fg_color=C.BG)
-                    active_windows.append(window)
-            except Exception:
-                logger.debug("Could not recolor an auxiliary window", exc_info=True)
-        self._theme_windows = active_windows
-        if profile_enabled:
-            profile["auxiliary_window_recolor_seconds"] = time.perf_counter() - auxiliary_started
-            profile["auxiliary_widget_trees"] = auxiliary_tree_stats
+                        view_timings[name] = time.perf_counter() - view_started
+            if profile_enabled:
+                profile["view_apply_seconds"] = view_timings
 
-        status_started = time.perf_counter()
-        self._update_theme_btn()
-        theme_button_seconds = time.perf_counter() - status_started
-        status_started = time.perf_counter()
-        self._mark_nav(getattr(self, "_current_view", "search"))
-        navigation_seconds = time.perf_counter() - status_started
-        status_started = time.perf_counter()
-        self._refresh_status()
-        status_seconds = time.perf_counter() - status_started
+            # Theater is a separate toplevel; keep it open and preserve mpv's canvas.
+            theater_started = time.perf_counter()
+            theater_tree_stats = {} if profile_enabled else None
+            if self._theater is not None:
+                try:
+                    changed += theme.recolor_widget_tree(
+                        self._theater, previous, current, stats=theater_tree_stats,
+                    )
+                    self._theater.configure(fg_color=C.BG)
+                    if getattr(self, "_theater_bar", None) is not None:
+                        self._theater_bar.configure(fg_color=C.SIDEBAR)
+                except Exception:
+                    logger.debug("Could not recolor the theater window", exc_info=True)
+            if profile_enabled:
+                profile["theater_recolor_seconds"] = time.perf_counter() - theater_started
+                profile["theater_widget_tree"] = theater_tree_stats
+
+            auxiliary_started = time.perf_counter()
+            active_windows = []
+            auxiliary_tree_stats = []
+            for window in self._theme_windows:
+                try:
+                    if window.winfo_exists():
+                        window_stats = {} if profile_enabled else None
+                        changed += theme.recolor_widget_tree(
+                            window, previous, current, stats=window_stats,
+                        )
+                        if profile_enabled:
+                            auxiliary_tree_stats.append(window_stats)
+                        window.configure(fg_color=C.BG)
+                        active_windows.append(window)
+                except Exception:
+                    logger.debug("Could not recolor an auxiliary window", exc_info=True)
+            self._theme_windows = active_windows
+            if profile_enabled:
+                profile["auxiliary_window_recolor_seconds"] = time.perf_counter() - auxiliary_started
+                profile["auxiliary_widget_trees"] = auxiliary_tree_stats
+
+            status_started = time.perf_counter()
+            self._update_theme_btn()
+            theme_button_seconds = time.perf_counter() - status_started
+            status_started = time.perf_counter()
+            self._mark_nav(getattr(self, "_current_view", "search"))
+            navigation_seconds = time.perf_counter() - status_started
+            status_started = time.perf_counter()
+            self._refresh_status()
+            status_seconds = time.perf_counter() - status_started
+
+        for page, draws in deferred_draws.items():
+            self._theme_deferred_draws.setdefault(page, {}).update(draws)
+        if profile_enabled:
+            profile["deferred_redraw_count"] = redraw_profile["hidden_draws_deferred"]
+            profile["visible_redraw_count"] = redraw_profile["draws_flushed"]
+            profile["deferred_idle_update_count"] = redraw_profile["idle_updates_deferred"]
+            profile["view_apply_seconds"] = view_timings
+            profile["appearance_redraw_failures"] = redraw_profile["draw_failures"]
+
         elapsed = time.perf_counter() - started
         if profile_enabled:
             profile["theme_button_seconds"] = theme_button_seconds
@@ -406,6 +431,26 @@ class TubeDeskApp(ctk.CTk):
             self._views[key].on_show()
         except Exception:
             pass
+        self._flush_deferred_theme_draws(key)
+
+    def _flush_deferred_theme_draws(self, key):
+        """Redraw a page's existing widgets once when a themed view is revealed."""
+        pending = getattr(self, "_theme_deferred_draws", {}).pop(key, {})
+        flushed = 0
+        failures = 0
+        for widget_ref, draw_ref in pending.values():
+            try:
+                widget = widget_ref()
+                draw = draw_ref()
+                if widget is not None and draw is not None and widget.winfo_exists():
+                    draw()
+                    flushed += 1
+            except Exception:
+                failures += 1
+                logger.debug("Could not flush a deferred theme redraw", exc_info=True)
+        result = {"page": key, "pending": len(pending), "flushed": flushed, "failures": failures}
+        self._theme_last_deferred_flush = result
+        return result
 
     # ------------------------------------------------------------------ player bar
     def _build_playerbar(self):
@@ -1930,6 +1975,7 @@ def _run_ci_smoke_test() -> int:
 
             measured_appearance_callback._theme_image_callback = image_callback
             measured_appearance_callback._theme_widget_class = widget_class
+            measured_appearance_callback._theme_original_callback = callback
             return measured_appearance_callback
 
         def measured_create_scaled(image, widget_scaling, appearance_mode):
@@ -2006,6 +2052,8 @@ def _run_ci_smoke_test() -> int:
                     app.show_view(visible_page)
                     app.update_idletasks()
                     app.update()
+                if app._theme_deferred_draws.get(visible_page):
+                    raise RuntimeError(f"Deferred theme redraws were not flushed before showing {visible_page}.")
 
                 accent = "Blue" if mode == "light" else "Red"
                 from_mode = C.MODE
@@ -2209,6 +2257,17 @@ def _run_ci_smoke_test() -> int:
             library.refresh = original_library_refresh
             downloads.rebuild = original_downloads_rebuild
             appearance_tracker.callback_list[:] = original_appearance_callbacks
+
+        deferred_flush_results = [
+            app._flush_deferred_theme_draws(page) for page in app._views
+        ]
+        deferred_flush_failures = sum(item["failures"] for item in deferred_flush_results)
+        if deferred_flush_failures:
+            raise RuntimeError(
+                f"Could not flush {deferred_flush_failures} hidden-view theme redraws after the benchmark."
+            )
+        report["theme_deferred_redraws_flushed"] = not bool(app._theme_deferred_draws)
+        report["theme_deferred_redraw_failures"] = deferred_flush_failures
 
         theme_max_seconds = max(theme_timings, default=0)
         report["theme_repeated_switches"] = all(

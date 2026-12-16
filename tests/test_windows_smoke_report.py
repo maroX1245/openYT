@@ -98,6 +98,10 @@ def test_theme_profile_summary_compacts_stage_and_widget_timings():
                          "image_seconds": 0.02, "failures": 0},
         },
         "theme_profile": {
+            "deferred_redraw_count": 5,
+            "visible_redraw_count": 10,
+            "deferred_idle_update_count": 20,
+            "appearance_redraw_failures": 0,
             "customtk_appearance_seconds": 0.04,
             "widget_tree_recolor_seconds": 0.08,
             "widget_tree": {
@@ -126,6 +130,7 @@ def test_theme_profile_summary_compacts_stage_and_widget_timings():
     assert diagnostic["switches"] == 100
     assert diagnostic["stages_ms_avg_max"]["visible"]["max"] == 100
     assert diagnostic["stages_ms_avg_max"]["tree"]["avg"] > 0
+    assert diagnostic["redraws"] == [10, 5, 20, 0]
     assert len(json.dumps(diagnostic, separators=(",", ":"))) < 3500
 
 

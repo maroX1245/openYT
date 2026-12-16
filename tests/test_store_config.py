@@ -122,3 +122,64 @@ def test_theme_recolors_widget_tree_without_replacing_widgets():
     assert accent.options["text_color"] == theme.C.ACCENT
     assert identities == (id(root), id(child), id(accent))
     theme.apply("dark", "Red")
+
+
+def test_theme_appearance_redraws_are_batched_and_hidden_widgets_can_be_deferred():
+    class FakeMisc:
+        idle_calls = 0
+
+        def update_idletasks(self):
+            type(self).idle_calls += 1
+
+    class FakeWidget(FakeMisc):
+        def __init__(self):
+            self.draw_calls = 0
+            self.mode = None
+
+        def _draw(self):
+            self.draw_calls += 1
+
+        def on_appearance_mode(self, mode):
+            self.mode = mode
+            self._draw()
+            self.update_idletasks()
+
+    widget = FakeWidget()
+    callback = widget.on_appearance_mode
+
+    def measured_callback(mode):
+        return callback(mode)
+
+    measured_callback._theme_original_callback = callback
+    tracker = type("Tracker", (), {"callback_list": [measured_callback]})
+    original_idle_update = FakeMisc.update_idletasks
+    deferred = {}
+
+    with theme.batch_appearance_redraws(
+        tracker,
+        defer_redraw=lambda owner: "library" if owner is widget else None,
+        deferred_draws=deferred,
+        tk_misc=FakeMisc,
+    ) as stats:
+        measured_callback("Light")
+        assert widget.draw_calls == 0
+        assert FakeMisc.idle_calls == 0
+
+    assert widget.mode == "Light"
+    assert widget.draw_calls == 0
+    assert stats["widgets_with_deferred_draw"] == 1
+    assert stats["idle_updates_deferred"] == 1
+    assert stats["hidden_draws_deferred"] == 1
+    assert FakeMisc.update_idletasks is original_idle_update
+    owner_ref, draw_ref = deferred["library"][id(widget)]
+    assert owner_ref() is widget
+    draw = draw_ref()
+    assert draw is not None
+    draw()
+    assert widget.draw_calls == 1
+
+    with theme.batch_appearance_redraws(tracker, tk_misc=FakeMisc) as visible_stats:
+        measured_callback("Dark")
+    assert widget.mode == "Dark"
+    assert widget.draw_calls == 2
+    assert visible_stats["draws_flushed"] == 1

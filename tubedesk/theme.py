@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import time
+import weakref
+from contextlib import contextmanager
 
 try:
     import tkinter as tk
@@ -143,6 +145,117 @@ def _color_for(value, option: str, old: dict[str, str], new: dict[str, str]):
                 return new.get(preferred, value)
     # Ambiguous non-background colors are safer unchanged than guessed.
     return value
+
+
+@contextmanager
+def batch_appearance_redraws(
+    appearance_tracker,
+    *,
+    defer_redraw=None,
+    deferred_draws: dict | None = None,
+    tk_misc=None,
+):
+    """Coalesce CustomTkinter's per-widget draws into one in-place redraw pass.
+
+    CustomTkinter's appearance callbacks update each widget and immediately draw
+    it, flushing Tk idle tasks after every callback. TubeDesk also recolors each
+    widget in place immediately after those callbacks. During that synchronous
+    main-thread sequence, keep the callbacks' state/image side effects but defer
+    ``_draw`` and ``update_idletasks``. Then draw visible widgets once and return
+    hidden-view redraws for delivery when that existing view is shown again.
+    """
+    callbacks = tuple(getattr(appearance_tracker, "callback_list", ()) or ())
+    deferred_draws = deferred_draws if deferred_draws is not None else {}
+    stats = {
+        "appearance_callbacks": len(callbacks),
+        "widgets_with_deferred_draw": 0,
+        "draws_flushed": 0,
+        "draw_failures": 0,
+        "idle_updates_deferred": 0,
+        "hidden_draws_deferred": 0,
+    }
+    saved_draws = []
+    seen_widgets = set()
+    missing = object()
+
+    def skip_draw(*_args, **_kwargs):
+        return None
+
+    def skip_idle_update(_widget):
+        stats["idle_updates_deferred"] += 1
+        return None
+
+    misc = tk_misc if tk_misc is not None else (
+        getattr(tk, "Misc", None) if tk is not None else None
+    )
+    original_update_idletasks = getattr(misc, "update_idletasks", None)
+    idle_method_patched = False
+    if callable(original_update_idletasks):
+        try:
+            misc.update_idletasks = skip_idle_update
+            idle_method_patched = True
+        except (AttributeError, TypeError):
+            logger.debug("Could not defer CustomTkinter idle updates", exc_info=True)
+
+    for callback in callbacks:
+        original_callback = getattr(callback, "_theme_original_callback", callback)
+        owner = getattr(original_callback, "__self__", None)
+        if owner is None or id(owner) in seen_widgets:
+            continue
+        draw = getattr(owner, "_draw", None)
+        if not callable(draw):
+            continue
+        instance_draw = getattr(owner, "__dict__", {}).get("_draw", missing)
+        try:
+            owner._draw = skip_draw
+        except (AttributeError, TypeError):
+            continue
+        seen_widgets.add(id(owner))
+        saved_draws.append((owner, draw, instance_draw))
+
+    stats["widgets_with_deferred_draw"] = len(saved_draws)
+    try:
+        yield stats
+    finally:
+        if idle_method_patched:
+            try:
+                misc.update_idletasks = original_update_idletasks
+            except (AttributeError, TypeError):
+                logger.debug("Could not restore Tk idle updates", exc_info=True)
+
+        # Restore every bound method before flushing any draw, so nested widget
+        # drawing uses CustomTkinter's original implementation as well.
+        for owner, _draw, instance_draw in saved_draws:
+            try:
+                if instance_draw is missing:
+                    delattr(owner, "_draw")
+                else:
+                    owner._draw = instance_draw
+            except (AttributeError, TypeError):
+                logger.debug("Could not restore a CustomTkinter draw method", exc_info=True)
+
+        for owner, draw, _instance_draw in saved_draws:
+            page = None
+            if callable(defer_redraw):
+                try:
+                    page = defer_redraw(owner)
+                except Exception:  # noqa: BLE001 - a bad visibility probe must not block theme updates.
+                    logger.debug("Could not identify a hidden theme widget", exc_info=True)
+            if page:
+                page_draws = deferred_draws.setdefault(page, {})
+                try:
+                    pending_draw = (weakref.ref(owner), weakref.WeakMethod(draw))
+                except TypeError:
+                    pending_draw = (lambda owner=owner: owner, lambda draw=draw: draw)
+                page_draws[id(owner)] = pending_draw
+                stats["hidden_draws_deferred"] += 1
+                continue
+            try:
+                draw()
+                stats["draws_flushed"] += 1
+            except Exception:  # noqa: BLE001 - a widget may be closing while the theme is applied.
+                stats["draw_failures"] += 1
+                logger.debug("Could not flush a CustomTkinter theme redraw", exc_info=True)
 
 
 def _recolor_widget_tree_fast(root, old: dict[str, str], new: dict[str, str]) -> int:

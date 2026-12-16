@@ -354,4 +354,3 @@ class SettingsView(ctk.CTkFrame):
         self.configure(fg_color=C.BG)
         self.scroll.configure(fg_color="transparent")
         self.theme_seg.set("Dark" if self.app.cfg.get("theme", "dark") == "dark" else "Light")
-        self._mark_accent()

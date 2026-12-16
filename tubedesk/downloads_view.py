@@ -317,6 +317,6 @@ class DownloadsView(ctk.CTkFrame):
         self.rebuild()
 
     def apply_theme(self):
+        """Recolor the existing queue in place without rebuilding rows or empty-state widgets."""
         self.configure(fg_color=C.BG)
         self.scroll.configure(fg_color="transparent")
-        self.rebuild()

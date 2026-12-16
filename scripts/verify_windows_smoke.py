@@ -23,6 +23,7 @@ _TRUE_FIELDS = (
     "theme_image_cache_retained",
     "theme_visible_change_verified",
     "theme_main_thread_only",
+    "theme_deferred_redraws_flushed",
     "theme_player_active_on_all_scenarios",
     "dialogs_preserved_on_theme_switch",
     "in_app_update_fallback_rendered",
@@ -95,6 +96,18 @@ def summarize_theme_profile(report: dict) -> dict:
         "final_layout_flush_seconds": lambda item: item.get("final_layout_flush_seconds"),
         "pending_after_callbacks_before": lambda item: item.get("pending_after_callbacks_before"),
         "pending_after_callbacks_after": lambda item: item.get("pending_after_callbacks_after"),
+        "deferred_redraw_count": lambda item: (item.get("theme_profile") or {}).get(
+            "deferred_redraw_count"
+        ),
+        "visible_redraw_count": lambda item: (item.get("theme_profile") or {}).get(
+            "visible_redraw_count"
+        ),
+        "deferred_idle_update_count": lambda item: (item.get("theme_profile") or {}).get(
+            "deferred_idle_update_count"
+        ),
+        "appearance_redraw_failures": lambda item: (item.get("theme_profile") or {}).get(
+            "appearance_redraw_failures"
+        ),
     }
     values_by_page: dict[str, dict[str, list[float]]] = {}
     all_values: dict[str, list[float]] = {name: [] for name in numeric_fields}
@@ -202,6 +215,12 @@ def summarize_theme_profile(report: dict) -> dict:
         ],
         "library_refresh_calls": sum(int(item.get("library_refresh_calls", 0)) for item in details),
         "downloads_rebuild_calls": sum(int(item.get("downloads_rebuild_calls", 0)) for item in details),
+        "redraws": [
+            sum(int((item.get("theme_profile") or {}).get("visible_redraw_count", 0)) for item in details),
+            sum(int((item.get("theme_profile") or {}).get("deferred_redraw_count", 0)) for item in details),
+            sum(int((item.get("theme_profile") or {}).get("deferred_idle_update_count", 0)) for item in details),
+            sum(int((item.get("theme_profile") or {}).get("appearance_redraw_failures", 0)) for item in details),
+        ],
         "fetches": [
             sum(int(item.get("service_fetch_calls", 0)) for item in details),
             sum(int(item.get("metadata_fetch_calls", 0)) for item in details),
