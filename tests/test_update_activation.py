@@ -36,10 +36,14 @@ class _Harness:
         self.updater = _Updater(pending)
         self.status = []
         self.actions = []
+        self.notifications = []
         self.toast = SimpleNamespace(show=lambda *args, **kwargs: None)
 
     def _set_update_ui(self, *args, **kwargs):
         self.status.append((args, kwargs))
+
+    def _show_update_notification(self, release, *, can_download: bool):
+        self.notifications.append((release.version, can_download))
 
     def _update_install_type(self):
         return "installer"
@@ -66,6 +70,7 @@ def test_activation_opens_confirmation_to_download_the_latest_update():
     app_module.TubeDeskApp._on_update_check(harness, _release(), automatic=True, error=None)
 
     assert harness.actions == [("download", "1.2.1")]
+    assert harness.notifications == []
     assert harness._native_toast_activation_pending is False
     assert harness.updater.notified == []
 
@@ -75,6 +80,7 @@ def test_activation_with_a_verified_pending_installer_opens_install_confirmation
     app_module.TubeDeskApp._on_update_check(harness, _release(), automatic=True, error=None)
 
     assert harness.actions == [("install", None)]
+    assert harness.notifications == []
     assert harness._native_toast_activation_pending is False
 
 
@@ -84,4 +90,5 @@ def test_automatic_check_does_not_open_a_dialog_without_toast_activation():
     app_module.TubeDeskApp._on_update_check(harness, _release(), automatic=True, error=None)
 
     assert harness.actions == []
+    assert harness.notifications == [("1.2.1", True)]
     assert harness.updater.notified == ["1.2.1"]
