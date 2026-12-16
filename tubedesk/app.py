@@ -2291,7 +2291,10 @@ def _run_ci_smoke_test() -> int:
                 f"Could not flush {deferred_flush_failures} hidden-view theme redraws after the benchmark."
             )
         report["theme_deferred_redraws_flushed"] = not bool(app._theme_deferred_draws)
-        report["theme_deferred_recolors_flushed"] = not bool(app._theme_deferred_recolors)
+        report["theme_deferred_recolors_pending"] = sorted(app._theme_deferred_recolors)
+        report["theme_deferred_recolors_consistent"] = all(
+            page != app._current_view for page in app._theme_deferred_recolors
+        )
         report["theme_deferred_redraw_failures"] = deferred_flush_failures
 
         theme_max_seconds = max(theme_timings, default=0)
