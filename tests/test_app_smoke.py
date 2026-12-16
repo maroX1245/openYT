@@ -145,7 +145,13 @@ def test_app_startup_mocked_search_theme_and_clean_shutdown(monkeypatch, tmp_pat
         while not app._closing and time.monotonic() < shutdown_deadline:
             app.update()
             time.sleep(0.01)
-        assert app._closing is True
+        assert app._closing is True, (
+            "Shutdown remained pending: "
+            f"background_tasks={app._background_pool.pending_count}, "
+            f"active_downloads={app.manager.active_count()}, "
+            f"close_requested={app._close_requested}, "
+            f"search_enrichment_futures={len(search._enrich_futures)}"
+        )
         saved = config_module.load_config()
         assert saved["theme"] == "light"
         assert "x" in saved["window"] and "y" in saved["window"]
