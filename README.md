@@ -38,16 +38,17 @@
 
 ### Portable version
 
-1. Open the [TubeDesk Releases](https://github.com/maroX1245/openYT/releases) page or the repository's **Actions** tab.
-2. Download the latest `TubeDesk-*-win64-portable.zip` release asset or the `TubeDesk-win64-portable` Actions artifact.
-3. Extract the **entire** ZIP to a writable folder. Keep `TubeDesk.exe` and its `_internal` directory together.
-4. Run `TubeDesk.exe`.
+1. Open the [TubeDesk Releases](https://github.com/maroX1245/openYT/releases) page.
+2. Download the `TubeDesk-*-win64-portable.zip` release asset. Releases produced by the updated workflow also include `SHA256SUMS.txt`; earlier releases may not.
+3. When provided, verify the archive against `SHA256SUMS.txt` before extracting it.
+4. Extract the **entire** ZIP to a writable folder. Keep `TubeDesk.exe` and its `_internal` directory together.
+5. Run `TubeDesk.exe`.
 
 No Python installation is required. The portable build includes the application runtime, mpv, FFmpeg/FFprobe, application assets, the dependency manifest, third-party notices, and license texts.
 
 ### Windows installer
 
-Download `TubeDesk-Setup-*-win64.exe` from the Releases page and run it. The setup wizard lets you choose the installation directory, creates a Start Menu shortcut, and offers an optional desktop shortcut. Uninstalling removes the installed application, shortcuts, and TubeDesk's per-user Windows notification identity/activator. User settings and library data are kept in the user's app-data folder unless the user removes them separately.
+Download `TubeDesk-Setup-*-win64.exe` from the Releases page. Releases produced by the updated workflow also include `SHA256SUMS.txt`; when provided, verify the installer against it before running. The setup wizard lets you choose the installation directory, creates a Start Menu shortcut, and offers an optional desktop shortcut. Uninstalling removes the installed application, shortcuts, and TubeDesk's per-user Windows notification identity/activator. User settings and library data are kept in the user's app-data folder unless the user removes them separately.
 
 > Builds are currently unsigned. Windows SmartScreen may show a first-run warning; verify the download source and release checksums before continuing.
 
@@ -147,6 +148,8 @@ python -m compileall -q tubedesk tests scripts
 
 Tests use mocked yt-dlp/player responses and local temporary files. They deliberately do not claim live YouTube availability. The Windows workflow also performs a native Tk startup/shutdown smoke test where available and checks that the executable contains the required runtime files and version metadata.
 
+The [Windows acceptance checklist](docs/windows-acceptance-checklist.md) covers final physical-PC tests that GitHub Actions cannot establish.
+
 ### Build Windows artifacts
 
 On a 64-bit Windows PC:
@@ -155,7 +158,7 @@ On a 64-bit Windows PC:
 2. Run `build.bat`.
 3. Find the portable ZIP under `dist\artifacts\` and the installer under `dist\installer\`.
 
-The build pins the baseline x86-64 mpv runtime and matching `mpv-dev` archives from release `20261210` (`mpv-dev` supplies `libmpv-2.dll`), plus the FFmpeg Windows release asset. Downloads retry transient network/integrity failures and verify the exact sizes and full SHA-256 digests published in upstream GitHub release metadata. The build stages libmpv with the runtime support files and records archive sizes, hashes, and runtime hashes in `DEPENDENCY_SOURCES.txt`. Hash-verified local assets are cached under the ignored `packaging/` directory. PyInstaller runs in **onedir** mode; the `_internal` folder must travel with `TubeDesk.exe`.
+The build pins the baseline x86-64 mpv runtime and matching `mpv-dev` archives from release `20261210` (`mpv-dev` supplies `libmpv-2.dll`). FFmpeg is locked to the x86-64 GPL asset with SHA-256 `957a41d656f48c08d7e6ee651dfb8c43468e9d4b17f137fa98729328005b1370`, version `N-130073-g2a475454f8-20261216`, and FFmpeg source revision `2a475454f8a995d0ce2aee733c09ddc711376c5c`; the fetcher fails closed if upstream metadata changes. The build records source revisions, download provenance, archive/runtime hashes, and license details in `DEPENDENCY_SOURCES.txt`. Hash-verified local assets are cached under the ignored `packaging/` directory. PyInstaller runs in **onedir** mode; the `_internal` folder must travel with `TubeDesk.exe`. The FFmpeg GPLv3 source-distribution obligations still require legal review before redistributing the packages.
 
 ### GitHub Actions
 

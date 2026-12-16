@@ -70,6 +70,7 @@ _COLOR_OPTIONS = (
     "selected_color", "selected_hover_color", "dropdown_fg_color",
     "dropdown_text_color", "dropdown_hover_color", "checkmark_color",
 )
+_CUSTOMTK_COLOR_OPTIONS: dict[type, tuple[str, ...]] = {}
 _BACKGROUND_OPTIONS = {
     "fg_color", "hover_color", "border_color", "button_color", "button_hover_color",
     "progress_color", "scrollbar_fg_color", "scrollbar_button_color",
@@ -145,6 +146,43 @@ def _color_for(value, option: str, old: dict[str, str], new: dict[str, str]):
                 return new.get(preferred, value)
     # Ambiguous non-background colors are safer unchanged than guessed.
     return value
+
+
+def _widget_color_options(widget, cget, *, stats=None, class_stats=None):
+    customtk_class = next(
+        (cls for cls in type(widget).__mro__ if cls.__module__.startswith("customtkinter.")),
+        None,
+    )
+    if customtk_class is None:
+        return _COLOR_OPTIONS
+    # CustomTkinter's supported options are class-fixed; avoid probing rejected
+    # Tk options on every widget during each theme change.
+    cached = _CUSTOMTK_COLOR_OPTIONS.get(customtk_class)
+    if cached is not None:
+        return cached
+
+    supported = []
+    for option in _COLOR_OPTIONS:
+        started = time.perf_counter() if stats is not None else 0.0
+        if stats is not None:
+            stats["color_cget_calls"] += 1
+            class_stats["color_cget_calls"] += 1
+        try:
+            cget(option)
+        except (AttributeError, KeyError, _TK_WIDGET_ERROR, ValueError):
+            if stats is not None:
+                stats["unsupported_color_options"] += 1
+        else:
+            supported.append(option)
+        finally:
+            if stats is not None:
+                elapsed = time.perf_counter() - started
+                stats["cget_seconds"] += elapsed
+                class_stats["cget_seconds"] += elapsed
+
+    result = tuple(supported)
+    _CUSTOMTK_COLOR_OPTIONS[customtk_class] = result
+    return result
 
 
 @contextmanager
@@ -258,17 +296,21 @@ def batch_appearance_redraws(
                 logger.debug("Could not flush a CustomTkinter theme redraw", exc_info=True)
 
 
-def _recolor_widget_tree_fast(root, old: dict[str, str], new: dict[str, str]) -> int:
+def _recolor_widget_tree_fast(
+    root, old: dict[str, str], new: dict[str, str], skip_subtrees: set[int] | None,
+) -> int:
     """Production traversal without profiling counters or timing overhead."""
     changed = 0
     stack = [root]
     while stack:
         widget = stack.pop()
+        if skip_subtrees and id(widget) in skip_subtrees:
+            continue
         configure = getattr(widget, "configure", None)
         cget = getattr(widget, "cget", None)
         if callable(configure) and callable(cget):
             updates = {}
-            for option in _COLOR_OPTIONS:
+            for option in _widget_color_options(widget, cget):
                 try:
                     current = cget(option)
                     target = _color_for(current, option, old, new)
@@ -300,6 +342,7 @@ def recolor_widget_tree(
     new: dict[str, str],
     *,
     stats: dict[str, object] | None = None,
+    skip_subtrees: set[int] | None = None,
 ) -> int:
     """Reconfigure known semantic color options without destroying any widgets.
 
@@ -310,10 +353,11 @@ def recolor_widget_tree(
 
     When ``stats`` is supplied, fill it with traversal and Tcl option-call counts
     and timings for the packaged GUI smoke test. The production path uses the
-    original uninstrumented traversal.
+    original uninstrumented traversal. ``skip_subtrees`` defers hidden views
+    until they become visible.
     """
     if stats is None:
-        return _recolor_widget_tree_fast(root, old, new)
+        return _recolor_widget_tree_fast(root, old, new, skip_subtrees)
 
     changed = 0
     widgets_visited = 0
@@ -324,6 +368,9 @@ def recolor_widget_tree(
     widgets_reconfigured = 0
     winfo_children_calls = 0
     cget_seconds = 0.0
+    stats["color_cget_calls"] = 0
+    stats["unsupported_color_options"] = 0
+    stats["cget_seconds"] = 0.0
     color_mapping_seconds = 0.0
     configure_seconds = 0.0
     child_lookup_seconds = 0.0
@@ -331,6 +378,8 @@ def recolor_widget_tree(
     stack = [root]
     while stack:
         widget = stack.pop()
+        if skip_subtrees and id(widget) in skip_subtrees:
+            continue
         widgets_visited += 1
         widget_class = type(widget).__name__
         class_stats = widget_classes.setdefault(widget_class, {
@@ -343,7 +392,10 @@ def recolor_widget_tree(
         cget = getattr(widget, "cget", None)
         if callable(configure) and callable(cget):
             updates = {}
-            for option in _COLOR_OPTIONS:
+            options = _widget_color_options(
+                widget, cget, stats=stats, class_stats=class_stats,
+            )
+            for option in options:
                 try:
                     color_cget_calls += 1
                     class_stats["color_cget_calls"] += 1
@@ -395,14 +447,14 @@ def recolor_widget_tree(
         stack.extend(children)
     stats.update({
         "widgets_visited": widgets_visited,
-        "color_cget_calls": color_cget_calls,
-        "unsupported_color_options": unsupported_color_options,
+        "color_cget_calls": color_cget_calls + stats["color_cget_calls"],
+        "unsupported_color_options": unsupported_color_options + stats["unsupported_color_options"],
         "configure_calls": configure_calls,
         "configure_failures": configure_failures,
         "widgets_reconfigured": widgets_reconfigured,
         "properties_reconfigured": changed,
         "winfo_children_calls": winfo_children_calls,
-        "cget_seconds": cget_seconds,
+        "cget_seconds": cget_seconds + stats["cget_seconds"],
         "color_mapping_seconds": color_mapping_seconds,
         "configure_seconds": configure_seconds,
         "child_lookup_seconds": child_lookup_seconds,

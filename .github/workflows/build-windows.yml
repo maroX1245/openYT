@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, "arena/**", "ci/**"]
     tags: ["v*"]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -113,6 +115,8 @@ jobs:
 
       - name: Download and verify mpv, FFmpeg, and FFprobe
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           $logPath = Join-Path $env:RUNNER_TEMP "dependency-fetch.log"
           python scripts/fetch_deps.py packaging *>&1 | Tee-Object -FilePath $logPath
@@ -515,7 +519,8 @@ jobs:
         run: |
           $portable = "dist\artifacts\TubeDesk-$env:APP_VERSION-win64-portable.zip"
           $installer = "dist\installer\TubeDesk-Setup-$env:APP_VERSION-win64.exe"
-          python scripts/verify_release_assets.py --portable $portable --installer $installer
+          $checksums = "dist\artifacts\SHA256SUMS.txt"
+          python scripts/verify_release_assets.py --portable $portable --installer $installer --write-checksums $checksums
           if ($LASTEXITCODE -ne 0) { throw "Release artifact verification failed with exit code $LASTEXITCODE." }
 
       - name: Upload Windows packaged smoke reports
@@ -544,6 +549,14 @@ jobs:
         with:
           name: TubeDesk-windows-installer
           path: dist/installer/TubeDesk-Setup-*-win64.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload SHA-256 checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: TubeDesk-checksums
+          path: dist/artifacts/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -577,7 +590,7 @@ jobs:
         run: |
           test "$GITHUB_EVENT_NAME" = "push"
           test "$GITHUB_REF_NAME" = "v$APP_VERSION"
-          python scripts/verify_release_assets.py --portable "release-assets/TubeDesk-${APP_VERSION}-win64-portable.zip" --installer "release-assets/TubeDesk-Setup-${APP_VERSION}-win64.exe"
+          python scripts/verify_release_assets.py --portable "release-assets/TubeDesk-${APP_VERSION}-win64-portable.zip" --installer "release-assets/TubeDesk-Setup-${APP_VERSION}-win64.exe" --checksums "release-assets/SHA256SUMS.txt"
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
