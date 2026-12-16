@@ -187,6 +187,15 @@ def summarize_theme_profile(report: dict) -> dict:
         "first_d2l_ms": round(float(report.get("theme_first_dark_to_light_seconds") or 0) * 1000, 2),
         "first_l2d_ms": round(float(report.get("theme_first_light_to_dark_seconds") or 0) * 1000, 2),
         "max_visible_ms": round(float(report.get("theme_max_seconds") or 0) * 1000, 2),
+        "smoke_baseline_ms": {
+            "startup": round(float(report.get("startup_seconds") or 0) * 1000, 2),
+            "search_render": round(float(report.get("search_render_seconds") or 0) * 1000, 2),
+            "search_responsiveness": round(float(report.get("search_responsiveness_seconds") or 0) * 1000, 2),
+            "library_500_render": round(float(report.get("library_500_render_seconds") or 0) * 1000, 2),
+            "library_1000_render": round(float(report.get("library_1000_render_seconds") or 0) * 1000, 2),
+            "library_1000_scroll": round(float(report.get("library_1000_scroll_seconds") or 0) * 1000, 2),
+            "playback_started": bool(report.get("player_playback_started")),
+        },
         "stages_ms_avg_max": {
             alias: milliseconds(all_values[field]) for alias, field in stage_fields.items()
         },

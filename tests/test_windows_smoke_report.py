@@ -5,7 +5,11 @@ import json
 
 import pytest
 
-from scripts.verify_windows_smoke import _TRUE_FIELDS, summarize_theme_profile, validate_report
+from scripts.verify_windows_smoke import (
+    _TRUE_FIELDS,
+    summarize_theme_profile,
+    validate_report,
+)
 
 
 def _report():
@@ -131,6 +135,8 @@ def test_theme_profile_summary_compacts_stage_and_widget_timings():
     assert diagnostic["stages_ms_avg_max"]["visible"]["max"] == 100
     assert diagnostic["stages_ms_avg_max"]["tree"]["avg"] > 0
     assert diagnostic["redraws"] == [10, 5, 20, 0]
+    assert diagnostic["smoke_baseline_ms"]["library_1000_render"] == 400
+    assert diagnostic["smoke_baseline_ms"]["playback_started"] is True
     assert len(json.dumps(diagnostic, separators=(",", ":"))) < 3500
 
 

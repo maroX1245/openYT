@@ -249,8 +249,7 @@ jobs:
             throw "Portable TubeDesk.exe did not write its smoke report (exit $($process.ExitCode))."
           }
           $smokeReportRaw = Get-Content $reportPath -Raw
-          Write-Host "Portable packaged Windows smoke report:"
-          Write-Output $smokeReportRaw
+          Write-Host "Portable packaged Windows smoke report is available in the smoke-report artifact."
           if ($process.ExitCode -ne 0) {
             $reportedError = $null
             try {
@@ -267,12 +266,27 @@ jobs:
           python scripts/verify_windows_smoke.py --report $reportPath --expected-install-type portable
           if ($LASTEXITCODE -ne 0) { throw "Portable Windows smoke report validation failed." }
           $smoke = ConvertFrom-Json -InputObject $smokeReportRaw
+          $playbackResult = if ($smoke.player_playback_started) { "passed" } else { "failed" }
           foreach ($name in @("ffmpeg.exe", "ffprobe.exe")) {
             $version = $smoke.ffmpeg_versions.PSObject.Properties[$name].Value
             if (-not $version) { throw "Portable smoke did not confirm $name." }
           }
           "## Packaged portable Windows smoke metrics" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          Get-Content $reportPath -Raw | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          $metricLines = @(
+            "| Metric | Result |",
+            "|---|---:|",
+            ("| Startup | {0:F3}s |" -f [double]$smoke.startup_seconds),
+            ("| Search render | {0:F3}s |" -f [double]$smoke.search_render_seconds),
+            ("| Search responsiveness | {0:F3}s |" -f [double]$smoke.search_responsiveness_seconds),
+            ("| Library render (500) | {0:F3}s |" -f [double]$smoke.library_500_render_seconds),
+            ("| Library render (1,000) | {0:F3}s |" -f [double]$smoke.library_1000_render_seconds),
+            ("| Library scroll (1,000) | {0:F3}s |" -f [double]$smoke.library_1000_scroll_seconds),
+            ("| First dark-to-light theme switch | {0:F3}s |" -f [double]$smoke.theme_first_dark_to_light_seconds),
+            ("| First light-to-dark theme switch | {0:F3}s |" -f [double]$smoke.theme_first_light_to_dark_seconds),
+            ("| Maximum of 100 visible theme switches | {0:F3}s |" -f [double]$smoke.theme_max_seconds),
+            ("| Embedded playback | {0} |" -f $playbackResult)
+          )
+          $metricLines | Add-Content -Path $env:GITHUB_STEP_SUMMARY
 
       - name: Summarize portable theme-switch measurements
         if: always()
@@ -289,12 +303,14 @@ jobs:
           "## Portable theme-switch profile" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           $summaryText | Add-Content -Path $env:GITHUB_STEP_SUMMARY
           $report = Get-Content $reportPath -Raw | ConvertFrom-Json
+          $summaryObject = $summaryText | ConvertFrom-Json
+          $summaryCompact = $summaryObject.diagnostic | ConvertTo-Json -Compress -Depth 10
+          $escaped = $summaryCompact.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+          $escaped = $escaped.Replace(':', '%3A').Replace(',', '%2C')
           if ($report.error -or $report.theme_max_seconds -ge 0.5) {
-            $summaryObject = $summaryText | ConvertFrom-Json
-            $summaryCompact = $summaryObject.diagnostic | ConvertTo-Json -Compress -Depth 10
-            $escaped = $summaryCompact.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-            $escaped = $escaped.Replace(':', '%3A').Replace(',', '%2C')
             Write-Output "::error file=.github/workflows/build-windows.yml,line=215,title=Portable theme profile::$escaped"
+          } else {
+            Write-Output "::notice title=Portable theme profile::$escaped"
           }
 
       - name: Create portable ZIP
@@ -404,7 +420,34 @@ jobs:
           python scripts/verify_windows_smoke.py --report $reportPath --expected-install-type installer
           if ($LASTEXITCODE -ne 0) { throw "Installed Windows smoke report validation failed." }
           "## Packaged installed Windows smoke metrics" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          Get-Content $reportPath -Raw | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          $installedSmoke = Get-Content $reportPath -Raw | ConvertFrom-Json
+          $installedMetricLines = @(
+            "| Metric | Result |",
+            "|---|---:|",
+            ("| Startup | {0:F3}s |" -f [double]$installedSmoke.startup_seconds),
+            ("| Search render | {0:F3}s |" -f [double]$installedSmoke.search_render_seconds),
+            ("| Search responsiveness | {0:F3}s |" -f [double]$installedSmoke.search_responsiveness_seconds),
+            ("| Library render (500) | {0:F3}s |" -f [double]$installedSmoke.library_500_render_seconds),
+            ("| Library render (1,000) | {0:F3}s |" -f [double]$installedSmoke.library_1000_render_seconds),
+            ("| Maximum of 100 visible theme switches | {0:F3}s |" -f [double]$installedSmoke.theme_max_seconds),
+            ("| Native notification verification | {0} |" -f $installedSmoke.native_toast_status)
+          )
+          $installedMetricLines | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          $installedDiagnostic = [ordered]@{
+            startup_ms = [math]::Round([double]$installedSmoke.startup_seconds * 1000, 2)
+            search_render_ms = [math]::Round([double]$installedSmoke.search_render_seconds * 1000, 2)
+            library_1000_render_ms = [math]::Round([double]$installedSmoke.library_1000_render_seconds * 1000, 2)
+            theme_max_ms = [math]::Round([double]$installedSmoke.theme_max_seconds * 1000, 2)
+            native_toast_status = $installedSmoke.native_toast_status
+            toast_activation_after_close_configured = $installedSmoke.toast_activation_after_close_configured
+            native_activation_callback_simulated = $installedSmoke.native_activation_callback_simulated
+            native_toast_host_activation_simulated = $installedSmoke.native_toast_host_activation_simulated
+            native_toast_activation_update_dialog_routed = $installedSmoke.native_toast_activation_update_dialog_routed
+          }
+          $installedJson = $installedDiagnostic | ConvertTo-Json -Compress -Depth 4
+          $installedEscaped = $installedJson.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+          $installedEscaped = $installedEscaped.Replace(':', '%3A').Replace(',', '%2C')
+          Write-Output "::notice title=Installed smoke and native notification::$installedEscaped"
 
       - name: Test loopback updater, installer update, portable staging, and data preservation
         shell: pwsh
