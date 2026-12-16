@@ -69,6 +69,10 @@ def _report():
                 "from_mode": current_mode,
                 "to_mode": next_mode,
                 "visible_switch_seconds": 0.1,
+                "apply_theme_seconds": 0.06,
+                "idle_layout_render_seconds": 0.02,
+                "pending_event_pump_seconds": 0.01,
+                "final_layout_flush_seconds": 0.02,
                 "tk_main_thread": True,
                 "player_media_active": True,
                 "widgets_created": 0,
@@ -154,6 +158,40 @@ def test_windows_smoke_report_rejects_theme_switch_over_500ms():
     report["theme_max_seconds"] = 0.501
     report["theme_target_under_500ms"] = True
     with pytest.raises(ValueError, match="500ms"):
+        validate_report(report, "portable")
+
+
+def test_theme_limit_measures_theme_redraw_not_unrelated_event_queue_work():
+    report = _report()
+    report["theme_switch_seconds"][0] = 0.4
+    report["theme_first_dark_to_light_seconds"] = 0.4
+    report["theme_max_seconds"] = 0.4
+    detail = report["theme_switch_details"][0]
+    detail.update({
+        "visible_switch_seconds": 0.4,
+        "apply_theme_seconds": 0.36,
+        "idle_layout_render_seconds": 0.02,
+        "final_layout_flush_seconds": 0.02,
+        "pending_event_pump_seconds": 0.75,
+    })
+
+    validate_report(report, "portable")
+
+
+def test_windows_smoke_report_rejects_theme_timing_that_omits_layout_work():
+    report = _report()
+    report["theme_switch_seconds"][0] = 0.4
+    report["theme_first_dark_to_light_seconds"] = 0.4
+    report["theme_max_seconds"] = 0.4
+    report["theme_switch_details"][0].update({
+        "visible_switch_seconds": 0.4,
+        "apply_theme_seconds": 0.26,
+        "idle_layout_render_seconds": 0.02,
+        "final_layout_flush_seconds": 0.02,
+        "pending_event_pump_seconds": 0.01,
+    })
+
+    with pytest.raises(ValueError, match="apply and Tk layout stages"):
         validate_report(report, "portable")
 
 

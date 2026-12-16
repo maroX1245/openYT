@@ -333,6 +333,19 @@ def validate_report(report: dict, expected_install_type: str) -> None:
              and details[1].get("from_mode") == "light" and details[1].get("to_mode") == "dark",
              "The second measured theme switch was not Light-to-Dark on Search.")
     for item in details:
+        timing_parts = (
+            item.get("apply_theme_seconds"),
+            item.get("idle_layout_render_seconds"),
+            item.get("final_layout_flush_seconds"),
+            item.get("pending_event_pump_seconds"),
+        )
+        _require(all(isinstance(value, (int, float)) and value >= 0 for value in timing_parts),
+                 "A theme switch did not record valid redraw and event-pump stages.")
+        rendered_seconds = sum(timing_parts[:3])
+        _require(
+            abs(item["visible_switch_seconds"] - rendered_seconds) <= 0.01,
+            "The measured theme time does not match the apply and Tk layout stages.",
+        )
         _require(item.get("tk_main_thread") is True,
                  "A measured theme switch did not run on Tk's main thread.")
         _require(item.get("player_media_active") is True,

@@ -32,10 +32,43 @@ UA = {"User-Agent": "TubeDesk-Windows-Build/1.1", "Accept": "application/vnd.git
 MPV_RELEASE_TAG = "20261210"
 MPV_RUNTIME_ASSET_NAME = "mpv-x86_64-20261210-git-afd386480c.7z"
 MPV_DEV_ASSET_NAME = "mpv-dev-x86_64-20261210-git-afd386480c.7z"
+MPV_RELEASE_ID = 476021562
+MPV_RUNTIME_ASSET_ID = 858006937
+MPV_RUNTIME_ASSET_SIZE = 34578079
+MPV_RUNTIME_ASSET_SHA256 = "f91b579ecbbf620c7dcd4de100e5a79589fb5ea224e9d2e95c78c792d5eea63a"
+MPV_DEV_ASSET_ID = 858006627
+MPV_DEV_ASSET_SIZE = 32156873
+MPV_DEV_ASSET_SHA256 = "9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5"
+MPV_SOURCE_REVISION = "afd386480c27e8556e9fdef503a9ca82ab754d4f"
+MPV_BUILDER_REVISION = "75033c1e5b207aee88d0c44a5839331ba64dfb5d"
+MPV_SOURCE_URL = f"https://github.com/mpv-player/mpv/tree/{MPV_SOURCE_REVISION}"
+MPV_BUILDER_SOURCE_URL = (
+    f"https://github.com/shinchiro/mpv-winbuild-cmake/tree/{MPV_BUILDER_REVISION}"
+)
 MPV_RELEASE_API = (
     f"https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/tags/{MPV_RELEASE_TAG}"
 )
 FFMPEG_RELEASE_API = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/tags/latest"
+FFMPEG_RELEASE_ID = 485023503
+FFMPEG_ASSET_NAME = "ffmpeg-master-latest-win64-gpl.zip"
+FFMPEG_ASSET_ID = 891102764
+FFMPEG_ASSET_SIZE = 205738041
+FFMPEG_ASSET_SHA256 = "957a41d656f48c08d7e6ee651dfb8c43468e9d4b17f137fa98729328005b1370"
+FFMPEG_DOWNLOAD_URL = (
+    "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/"
+    f"{FFMPEG_ASSET_NAME}"
+)
+FFMPEG_VERSION = (
+    "ffmpeg version N-130073-g2a475454f8-20261216 "
+    "Copyright (c) 2000-2026 the FFmpeg developers"
+)
+FFMPEG_VERSION_PREFIX = "N-130073-g2a475454f8-20261216"
+FFMPEG_SOURCE_REVISION = "2a475454f8a995d0ce2aee733c09ddc711376c5c"
+FFMPEG_BUILDER_REVISION = "0b392d468c422feddf541738819e53fcc5a857c4"
+FFMPEG_SOURCE_URL = f"https://github.com/FFmpeg/FFmpeg/tree/{FFMPEG_SOURCE_REVISION}"
+FFMPEG_BUILDER_SOURCE_URL = (
+    f"https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/{FFMPEG_BUILDER_REVISION}"
+)
 CACHE_NAME = ".dependency-cache.json"
 DEPENDENCY_MANIFEST_NAME = "DEPENDENCY_SOURCES.txt"
 MPV_RUNTIME_DIR = "mpv-runtime"
@@ -445,8 +478,10 @@ def _verify_cached_record(
             expected_assets = [
                 {
                     "name": item.get("name"),
+                    "id": item.get("id"),
                     "size": int(item.get("size") or 0),
                     "sha256": _asset_digest(item),
+                    "download_url": item.get("browser_download_url"),
                 }
                 for item in (asset, *additional_assets)
             ]
@@ -494,6 +529,32 @@ def select_mpv_dev_asset(release: dict, runtime_asset: dict) -> dict | None:
                  if isinstance(item, dict) and item.get("name") == MPV_DEV_ASSET_NAME), None)
 
 
+def _verify_pinned_mpv_release(release: dict, runtime_asset: dict, dev_asset: dict) -> None:
+    if release.get("id") != MPV_RELEASE_ID or str(release.get("tag_name") or "") != MPV_RELEASE_TAG:
+        raise RuntimeError("The mpv release metadata no longer identifies the pinned build.")
+    expected_assets = (
+        (
+            runtime_asset, MPV_RUNTIME_ASSET_ID, MPV_RUNTIME_ASSET_NAME,
+            MPV_RUNTIME_ASSET_SIZE, MPV_RUNTIME_ASSET_SHA256,
+        ),
+        (
+            dev_asset, MPV_DEV_ASSET_ID, MPV_DEV_ASSET_NAME,
+            MPV_DEV_ASSET_SIZE, MPV_DEV_ASSET_SHA256,
+        ),
+    )
+    for asset, asset_id, name, size, digest in expected_assets:
+        expected_url = (
+            f"https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/"
+            f"{MPV_RELEASE_TAG}/{name}"
+        )
+        if (asset.get("id") != asset_id
+                or asset.get("name") != name
+                or asset.get("size") != size
+                or _asset_digest(asset) != digest
+                or asset.get("browser_download_url") != expected_url):
+            raise RuntimeError(f"The mpv release asset does not match the pinned archive: {name}.")
+
+
 def _find_mpv_library(runtime_dir: Path) -> Path | None:
     matches = [path for path in runtime_dir.rglob("*")
                if path.is_file() and path.name.lower() in {"mpv-2.dll", "libmpv-2.dll"}]
@@ -512,20 +573,28 @@ def _mpv_record(release: dict, asset: dict, dev_asset: dict, runtime_dir: Path) 
     return {
         "component": "mpv / libmpv runtime",
         "release": str(release.get("tag_name") or "unknown"),
+        "release_id": MPV_RELEASE_ID,
         "asset": asset["name"],
         "asset_sha256": f"sha256:{_asset_digest(asset)}",
         "assets": [
             {
                 "name": item["name"],
+                "id": item["id"],
                 "size": int(item["size"]),
                 "sha256": _asset_digest(item),
+                "download_url": item["browser_download_url"],
             }
             for item in assets
         ],
         "runtime_sha256": _sha256_file(library),
         "runtime_tree_sha256": tree_hash,
         "files": {f"{MPV_RUNTIME_DIR}/{relative}": digest for relative, digest in files.items()},
-        "source": "https://github.com/shinchiro/mpv-winbuild-cmake",
+        "source_revision": MPV_SOURCE_REVISION,
+        "build_revision": MPV_BUILDER_REVISION,
+        "source": MPV_SOURCE_URL,
+        "build_source": MPV_BUILDER_SOURCE_URL,
+        "corresponding_source": MPV_SOURCE_URL,
+        "license": "mpv/libmpv dual-license options; exact binary license requires legal review",
     }
 
 
@@ -542,6 +611,7 @@ def fetch_mpv() -> bool:
         dev_asset = select_mpv_dev_asset(release, asset)
         if dev_asset is None:
             raise RuntimeError(f"No matching mpv-dev archive was found for {asset['name']}.")
+        _verify_pinned_mpv_release(release, asset, dev_asset)
         cached = _verify_cached_record("mpv", release, asset, additional_assets=(dev_asset,))
         if cached:
             _write_component_record("mpv", cached)
@@ -639,7 +709,18 @@ def fetch_mpv() -> bool:
 # ---------------------------------------------------------------------------
 def select_ffmpeg_asset(release: dict) -> dict | None:
     return next((item for item in (release.get("assets") or [])
-                 if item.get("name") == "ffmpeg-master-latest-win64-gpl.zip"), None)
+                 if isinstance(item, dict) and item.get("name") == FFMPEG_ASSET_NAME), None)
+
+
+def _verify_pinned_ffmpeg_release(release: dict, asset: dict) -> None:
+    if release.get("id") != FFMPEG_RELEASE_ID or release.get("tag_name") != "latest":
+        raise RuntimeError("The FFmpeg release metadata no longer identifies the pinned build.")
+    if (asset.get("id") != FFMPEG_ASSET_ID
+            or asset.get("name") != FFMPEG_ASSET_NAME
+            or asset.get("size") != FFMPEG_ASSET_SIZE
+            or _asset_digest(asset) != FFMPEG_ASSET_SHA256
+            or asset.get("browser_download_url") != FFMPEG_DOWNLOAD_URL):
+        raise RuntimeError("The FFmpeg release asset does not match the pinned binary and SHA-256.")
 
 
 def _check_pe_executable(path: Path) -> None:
@@ -653,13 +734,18 @@ def _check_ffmpeg_version() -> str:
         return "Version check skipped on non-Windows build host"
     result = subprocess.run([str(DEST / "ffmpeg.exe"), "-version"], check=True,
                             capture_output=True, text=True, timeout=45)
-    version = (result.stdout or "").splitlines()[0] if result.stdout else ""
-    if not version.lower().startswith("ffmpeg version"):
-        raise RuntimeError("ffmpeg.exe did not report a valid version.")
+    lines = (result.stdout or "").splitlines()
+    version = lines[0] if lines else ""
+    configuration = next((line for line in lines if line.startswith("configuration:")), "")
+    if version != FFMPEG_VERSION:
+        raise RuntimeError(f"ffmpeg.exe version differs from the pinned build: {version!r}.")
+    if not all(flag in configuration for flag in ("--enable-gpl", "--enable-version3")):
+        raise RuntimeError("ffmpeg.exe does not report the expected GPLv3-enabled configuration.")
     probe = subprocess.run([str(DEST / "ffprobe.exe"), "-version"], check=True,
                            capture_output=True, text=True, timeout=45)
-    if not (probe.stdout or "").lower().startswith("ffprobe version"):
-        raise RuntimeError("ffprobe.exe did not report a valid version.")
+    probe_version = (probe.stdout or "").splitlines()
+    if not probe_version or not probe_version[0].startswith(f"ffprobe version {FFMPEG_VERSION_PREFIX} "):
+        raise RuntimeError("ffprobe.exe version differs from the pinned FFmpeg build.")
     return version
 
 
@@ -670,8 +756,13 @@ def fetch_ffmpeg() -> bool:
         asset = select_ffmpeg_asset(release)
         if asset is None:
             raise RuntimeError("No 64-bit GPL FFmpeg release asset was found.")
+        _verify_pinned_ffmpeg_release(release, asset)
         cached = _verify_cached_record("ffmpeg", release, asset)
-        if cached and all(name in cached.get("files", {}) for name in names):
+        if (cached
+                and cached.get("version") == FFMPEG_VERSION
+                and cached.get("source_revision") == FFMPEG_SOURCE_REVISION
+                and cached.get("build_revision") == FFMPEG_BUILDER_REVISION
+                and all(name in cached.get("files", {}) for name in names)):
             _write_component_record("ffmpeg", cached)
             print("[ffmpeg] reusing hash-verified runtime:", asset["name"])
             return True
@@ -711,13 +802,23 @@ def fetch_ffmpeg() -> bool:
             tree_hash = hashlib.sha256("".join(f"{name}:{files[name]}\n" for name in sorted(files)).encode()).hexdigest()
             record = {
                 "component": "FFmpeg / FFprobe",
-                "release": str(release.get("tag_name") or "latest"),
+                "release": str(release["tag_name"]),
+                "release_id": FFMPEG_RELEASE_ID,
                 "asset": asset["name"],
+                "asset_id": FFMPEG_ASSET_ID,
+                "asset_size": FFMPEG_ASSET_SIZE,
                 "asset_sha256": str(asset["digest"]),
                 "runtime_sha256": files["ffmpeg.exe"],
                 "runtime_tree_sha256": tree_hash,
                 "files": files,
-                "source": "https://github.com/FFmpeg/FFmpeg and https://github.com/FFmpeg-Builds/FFmpeg-Builds",
+                "version": version,
+                "source_revision": FFMPEG_SOURCE_REVISION,
+                "build_revision": FFMPEG_BUILDER_REVISION,
+                "source": FFMPEG_SOURCE_URL,
+                "build_source": FFMPEG_BUILDER_SOURCE_URL,
+                "corresponding_source": FFMPEG_SOURCE_URL,
+                "license": "GPL-3.0-or-later (--enable-gpl --enable-version3)",
+                "download_url": FFMPEG_DOWNLOAD_URL,
                 "version": version,
             }
             _save_cache_component("ffmpeg", record)
@@ -747,13 +848,21 @@ def write_dependency_manifest() -> Path:
         if record.get("assets"):
             for asset in record["assets"]:
                 lines.append(f"  asset: {asset.get('name', 'unknown')}")
+                if asset.get("id") is not None:
+                    lines.append(f"    asset_id: {asset['id']}")
+                if asset.get("download_url"):
+                    lines.append(f"    download_url: {asset['download_url']}")
                 lines.append(f"    size: {asset.get('size', 'unknown')} bytes")
                 lines.append(f"    sha256: {asset.get('sha256', 'unknown')}")
         else:
-            for key in ("asset", "asset_sha256"):
+            for key in ("asset", "asset_id", "asset_size", "asset_sha256", "download_url"):
                 if record.get(key):
                     lines.append(f"  {key}: {record[key]}")
-        for key in ("release", "runtime_sha256", "runtime_tree_sha256", "version", "source"):
+        for key in (
+            "release", "release_id", "runtime_sha256", "runtime_tree_sha256", "version",
+            "source_revision", "build_revision", "source", "build_source",
+            "corresponding_source", "license",
+        ):
             if record.get(key):
                 lines.append(f"  {key}: {record[key]}")
         lines.append("")

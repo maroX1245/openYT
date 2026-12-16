@@ -13,6 +13,8 @@ TubeDesk is a Windows desktop application for finding, organizing, playing, and 
 - Adds rotating local logs and a diagnostic ZIP export that includes redacted logs and runtime details, not media, browser profiles, or environment variables.
 - Expands the Windows packaged smoke workflow to cover portable and installed builds, local embedded playback, repeated theme timing, persistence, Library virtualization/scroll working set, notification routing, and uninstall cleanup.
 - Ships Windows-Toasts/WinRT notices and license files with the packaged application.
+- Pins the FFmpeg build by release/asset ID, SHA-256, exact version, and FFmpeg source revision; the package manifest records the build-script revision and source links.
+- Generates `SHA256SUMS.txt` from the final portable ZIP and Windows installer, then verifies it again before release publication.
 
 ## Windows compatibility
 
@@ -50,10 +52,10 @@ Open **Settings → About & updates** to check manually or change the daily auto
 
 ## Third-party acknowledgments and licenses
 
-TubeDesk acknowledges the maintainers of Python 3.11 (PSF License), CustomTkinter and Pillow (MIT), yt-dlp (Unlicense), Requests (Apache-2.0), Windows-Toasts (Apache-2.0), PyWinRT (MIT), python-mpv/libmpv (GPL-2.0-or-later or LGPL-2.1-or-later), FFmpeg/FFprobe (the selected GPL build), PyInstaller (GPL-2.0 with its exception), and supporting libraries including certifi (MPL-2.0), idna/darkdetect (BSD-3-Clause), and urllib3/charset-normalizer (MIT). BtbN's FFmpeg build scripts are MIT-licensed.
+TubeDesk acknowledges the maintainers of Python 3.11 (PSF License), CustomTkinter and Pillow (MIT), yt-dlp (Unlicense), Requests (Apache-2.0), Windows-Toasts (Apache-2.0), PyWinRT (MIT), python-mpv/libmpv (GPL-2.0-or-later or LGPL-2.1-or-later), FFmpeg/FFprobe (GPL-3.0-or-later build), PyInstaller (GPL-2.0 with its exception), and supporting libraries including certifi (MPL-2.0), idna/darkdetect (BSD-3-Clause), and urllib3/charset-normalizer (MIT). BtbN's FFmpeg build scripts are MIT-licensed.
 
-The package includes applicable license texts in `licenses/` and a component summary in `THIRD_PARTY_NOTICES.md`. `DEPENDENCY_SOURCES.txt` records the exact upstream archive names, sizes, and published SHA-256 digests. Review the included notices and licenses before redistributing the application or its bundled binaries.
+The package includes license texts in `licenses/`, a component summary in `THIRD_PARTY_NOTICES.md`, and exact dependency provenance in `DEPENDENCY_SOURCES.txt`. The selected FFmpeg build uses `--enable-gpl --enable-version3`; its distribution is GPL-3.0-or-later. The FFmpeg source revision is linked in the manifest, but a complete corresponding-source package or valid source offer for FFmpeg and every enabled external codec has not yet been established. Legal review is a release gate; this release note does not claim that all redistribution obligations have been satisfied.
 
 ## Verification
 
-The automated suite uses local mocks and fixtures; it makes no live YouTube requests. The Windows Actions workflow verifies upstream dependency digests, tests and packages the app, inspects the resulting portable ZIP and installer, runs the packaged Windows smoke tests, and checks that uninstall removes the app's per-user toast registration. No v1.2.0 Windows build or release has been published yet.
+The automated suite uses local mocks and fixtures; it makes no live YouTube requests. The Windows Actions workflow verifies upstream dependency digests, tests and packages the app, inspects the resulting portable ZIP and installer, runs the packaged Windows smoke tests, and checks that uninstall removes the app's per-user toast registration. Release assets are expected to include the portable ZIP, installer, and `SHA256SUMS.txt`; the workflow creates the sums from the final package bytes and validates them before publication. Official publication requires a successful Windows release build, resolved corresponding-source/legal review, and explicit release-owner approval.

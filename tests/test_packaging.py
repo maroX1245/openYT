@@ -259,6 +259,8 @@ def test_release_selectors_pin_matching_x64_mpv_20261210_archives():
     assert fetch_deps.MPV_RELEASE_TAG == "20261210"
     assert fetch_deps.MPV_RUNTIME_ASSET_NAME == runtime_name
     assert fetch_deps.MPV_DEV_ASSET_NAME == dev_name
+    assert fetch_deps.MPV_SOURCE_REVISION == "afd386480c27e8556e9fdef503a9ca82ab754d4f"
+    assert fetch_deps.MPV_BUILDER_REVISION == "75033c1e5b207aee88d0c44a5839331ba64dfb5d"
     release = {"assets": [
         {"name": "mpv-dev-x86_64-v3-20261210-git-afd386480c.7z"},
         {"name": "mpv-x86_64-v3-20261210-git-afd386480c.7z"},
@@ -272,12 +274,78 @@ def test_release_selectors_pin_matching_x64_mpv_20261210_archives():
     assert fetch_deps.select_mpv_dev_asset(release, runtime_asset)["name"] == dev_name
     assert fetch_deps.select_mpv_dev_asset({"assets": []}, runtime_asset) is None
     assert fetch_deps.select_mpv_asset({"assets": [{"name": "mpv-x86_64-20261211-git-newer.7z"}]}) is None
+    assert fetch_deps.FFMPEG_ASSET_NAME == "ffmpeg-master-latest-win64-gpl.zip"
+    assert fetch_deps.FFMPEG_ASSET_SHA256 == "957a41d656f48c08d7e6ee651dfb8c43468e9d4b17f137fa98729328005b1370"
+    assert fetch_deps.FFMPEG_VERSION.startswith("ffmpeg version N-130073-g2a475454f8-20261216")
+    assert fetch_deps.FFMPEG_SOURCE_REVISION == "2a475454f8a995d0ce2aee733c09ddc711376c5c"
 
     ffmpeg_release = {"assets": [
         {"name": "ffmpeg-master-latest-win64-lgpl.zip"},
-        {"name": "ffmpeg-master-latest-win64-gpl.zip"},
+        {"name": fetch_deps.FFMPEG_ASSET_NAME},
     ]}
-    assert fetch_deps.select_ffmpeg_asset(ffmpeg_release)["name"] == "ffmpeg-master-latest-win64-gpl.zip"
+    assert fetch_deps.select_ffmpeg_asset(ffmpeg_release)["name"] == fetch_deps.FFMPEG_ASSET_NAME
+
+
+def test_mpv_release_metadata_must_match_both_pinned_archives():
+    release = {"id": fetch_deps.MPV_RELEASE_ID, "tag_name": fetch_deps.MPV_RELEASE_TAG}
+
+    def asset(name, asset_id, size, digest):
+        return {
+            "id": asset_id,
+            "name": name,
+            "size": size,
+            "digest": "sha256:" + digest,
+            "browser_download_url": (
+                f"https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/"
+                f"{fetch_deps.MPV_RELEASE_TAG}/{name}"
+            ),
+        }
+
+    runtime = asset(
+        fetch_deps.MPV_RUNTIME_ASSET_NAME,
+        fetch_deps.MPV_RUNTIME_ASSET_ID,
+        fetch_deps.MPV_RUNTIME_ASSET_SIZE,
+        fetch_deps.MPV_RUNTIME_ASSET_SHA256,
+    )
+    dev = asset(
+        fetch_deps.MPV_DEV_ASSET_NAME,
+        fetch_deps.MPV_DEV_ASSET_ID,
+        fetch_deps.MPV_DEV_ASSET_SIZE,
+        fetch_deps.MPV_DEV_ASSET_SHA256,
+    )
+    fetch_deps._verify_pinned_mpv_release(release, runtime, dev)
+
+    with pytest.raises(RuntimeError, match="pinned"):
+        fetch_deps._verify_pinned_mpv_release({**release, "id": -1}, runtime, dev)
+    with pytest.raises(RuntimeError, match="pinned archive"):
+        fetch_deps._verify_pinned_mpv_release(
+            release, {**runtime, "digest": "sha256:" + "0" * 64}, dev,
+        )
+
+
+def test_ffmpeg_release_metadata_must_match_the_pinned_release_and_asset():
+    release = {
+        "id": fetch_deps.FFMPEG_RELEASE_ID,
+        "tag_name": "latest",
+    }
+    asset = {
+        "id": fetch_deps.FFMPEG_ASSET_ID,
+        "name": fetch_deps.FFMPEG_ASSET_NAME,
+        "size": fetch_deps.FFMPEG_ASSET_SIZE,
+        "digest": "sha256:" + fetch_deps.FFMPEG_ASSET_SHA256,
+        "browser_download_url": fetch_deps.FFMPEG_DOWNLOAD_URL,
+    }
+    fetch_deps._verify_pinned_ffmpeg_release(release, asset)
+
+    for changed_release, changed_asset in (
+        ({**release, "id": release["id"] + 1}, asset),
+        (release, {**asset, "id": asset["id"] + 1}),
+        (release, {**asset, "size": asset["size"] + 1}),
+        (release, {**asset, "digest": "sha256:" + "0" * 64}),
+        (release, {**asset, "browser_download_url": "https://example.com/ffmpeg.zip"}),
+    ):
+        with pytest.raises(RuntimeError, match="pinned"):
+            fetch_deps._verify_pinned_ffmpeg_release(changed_release, changed_asset)
 
 
 def test_mpv_fetch_fails_closed_when_matching_dev_archive_is_missing(monkeypatch, tmp_path):
@@ -340,16 +408,32 @@ def test_mpv_fetch_combines_runtime_and_dev_archives_and_reuses_verified_cache(m
                         "mpv-dev-x86_64-20261210/include/mpv/client.h")
 
     runtime_asset = {
+        "id": fetch_deps.MPV_RUNTIME_ASSET_ID,
         "name": fetch_deps.MPV_RUNTIME_ASSET_NAME, "size": runtime_archive.stat().st_size,
         "digest": "sha256:" + "d" * 64,
-        "browser_download_url": "https://github.com/example/release/mpv.7z",
+        "browser_download_url": (
+            f"https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/"
+            f"{fetch_deps.MPV_RELEASE_TAG}/{fetch_deps.MPV_RUNTIME_ASSET_NAME}"
+        ),
     }
     dev_asset = {
+        "id": fetch_deps.MPV_DEV_ASSET_ID,
         "name": fetch_deps.MPV_DEV_ASSET_NAME, "size": dev_archive.stat().st_size,
         "digest": "sha256:" + "c" * 64,
-        "browser_download_url": "https://github.com/example/release/mpv-dev.7z",
+        "browser_download_url": (
+            f"https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/"
+            f"{fetch_deps.MPV_RELEASE_TAG}/{fetch_deps.MPV_DEV_ASSET_NAME}"
+        ),
     }
-    release = {"tag_name": "20261210", "assets": [runtime_asset, dev_asset]}
+    monkeypatch.setattr(fetch_deps, "MPV_RUNTIME_ASSET_SIZE", runtime_archive.stat().st_size)
+    monkeypatch.setattr(fetch_deps, "MPV_RUNTIME_ASSET_SHA256", "d" * 64)
+    monkeypatch.setattr(fetch_deps, "MPV_DEV_ASSET_SIZE", dev_archive.stat().st_size)
+    monkeypatch.setattr(fetch_deps, "MPV_DEV_ASSET_SHA256", "c" * 64)
+    release = {
+        "id": fetch_deps.MPV_RELEASE_ID,
+        "tag_name": fetch_deps.MPV_RELEASE_TAG,
+        "assets": [runtime_asset, dev_asset],
+    }
     archives = {runtime_asset["name"]: runtime_archive, dev_asset["name"]: dev_archive}
     downloaded = []
     monkeypatch.setattr(fetch_deps, "DEST", destination)
@@ -400,18 +484,26 @@ def test_ffmpeg_fetch_verifies_pe_files_and_reuses_hash_verified_cache(monkeypat
         zip_file.writestr("ffmpeg-master-latest-win64-gpl/bin/ffprobe.exe", payload)
 
     asset = {
-        "name": "ffmpeg-master-latest-win64-gpl.zip", "size": archive.stat().st_size,
+        "id": fetch_deps.FFMPEG_ASSET_ID,
+        "name": fetch_deps.FFMPEG_ASSET_NAME, "size": archive.stat().st_size,
         "digest": "sha256:" + "e" * 64,
         "browser_download_url": "https://github.com/example/release/ffmpeg.zip",
     }
-    release = {"tag_name": "latest", "assets": [asset]}
+    monkeypatch.setattr(fetch_deps, "FFMPEG_ASSET_SIZE", archive.stat().st_size)
+    monkeypatch.setattr(fetch_deps, "FFMPEG_ASSET_SHA256", "e" * 64)
+    monkeypatch.setattr(fetch_deps, "FFMPEG_DOWNLOAD_URL", asset["browser_download_url"])
+    release = {
+        "id": fetch_deps.FFMPEG_RELEASE_ID,
+        "tag_name": "latest",
+        "assets": [asset],
+    }
     downloaded = []
     monkeypatch.setattr(fetch_deps, "DEST", destination)
     monkeypatch.setattr(fetch_deps, "_dependency_records", [])
     monkeypatch.setattr(fetch_deps, "_get_json", lambda _url: release)
     monkeypatch.setattr(fetch_deps, "_download_asset",
                         lambda *_args, **_kwargs: (downloaded.append(True), archive)[1])
-    monkeypatch.setattr(fetch_deps, "_check_ffmpeg_version", lambda: "ffmpeg version fixture")
+    monkeypatch.setattr(fetch_deps, "_check_ffmpeg_version", lambda: fetch_deps.FFMPEG_VERSION)
 
     assert fetch_deps.fetch_ffmpeg() is True
     assert (destination / "ffmpeg.exe").read_bytes() == payload
