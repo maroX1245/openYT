@@ -147,6 +147,34 @@ def test_streamed_asset_download_checks_size_and_digest(monkeypatch):
         path.unlink(missing_ok=True)
 
 
+def test_github_api_requests_use_workflow_token_without_forwarding_it_to_asset_hosts(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    requests = []
+
+    class FakeResponse:
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _count=-1):
+            return b'{"ok": true}'
+
+    def fake_urlopen(request, **_kwargs):
+        requests.append(request)
+        return FakeResponse()
+
+    monkeypatch.setattr(fetch_deps.urllib.request, "urlopen", fake_urlopen)
+    assert fetch_deps._get("https://api.github.com/repos/example/project") == b'{"ok": true}'
+    assert fetch_deps._get("https://github.com/example/project/releases/download/v1/asset.zip") == b'{"ok": true}'
+
+    assert requests[0].get_header("Authorization") == "Bearer test-token"
+    assert requests[1].get_header("Authorization") is None
+
+
 def test_streamed_download_retries_transient_tls_error_then_verifies(monkeypatch):
     payload = b"retryable release fixture"
     digest = hashlib.sha256(payload).hexdigest()

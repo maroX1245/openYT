@@ -115,6 +115,8 @@ jobs:
 
       - name: Download and verify mpv, FFmpeg, and FFprobe
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           $logPath = Join-Path $env:RUNNER_TEMP "dependency-fetch.log"
           python scripts/fetch_deps.py packaging *>&1 | Tee-Object -FilePath $logPath

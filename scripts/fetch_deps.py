@@ -81,7 +81,11 @@ _dependency_records: list[dict] = []
 
 
 def _get(url: str, timeout: int = 120, max_bytes: int | None = None) -> bytes:
-    request = urllib.request.Request(url, headers=UA)
+    headers = dict(UA)
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and url.startswith("https://api.github.com/"):
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         length = response.headers.get("Content-Length")
         if max_bytes is not None and length:
