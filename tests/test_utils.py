@@ -1,8 +1,7 @@
 """Small helper and local media fixture tests."""
 from PIL import Image
 
-from tubedesk import utils
-from tubedesk import thumbcache
+from tubedesk import thumbcache, utils
 from tubedesk.workers import DaemonThreadPool
 
 

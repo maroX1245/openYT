@@ -1,97 +1,103 @@
-"""Small daemon-backed worker helpers for cancellable, non-blocking UI work."""
+"""Bounded executor helpers for background work and Tk-thread handoff."""
 from __future__ import annotations
 
-import queue
+import logging
 import threading
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+
+logger = logging.getLogger(__name__)
 
 
-class DaemonThreadPool:
-    """A bounded-size daemon pool for short background UI jobs.
+class BoundedThreadPool:
+    """A ``ThreadPoolExecutor`` with an explicit limit on queued plus running work.
 
-    Unlike ``ThreadPoolExecutor``, pending work cannot keep a desktop process
-    alive after the root window closes. The queue itself is bounded so a large
-    library refresh cannot create an unbounded backlog of thumbnail requests.
+    ``ThreadPoolExecutor`` normally accepts an unbounded queue. GUI callers should
+    either coalesce work before submitting or handle ``None`` when this bounded
+    pool is saturated. A finished future always releases its queue slot.
     """
 
-    def __init__(self, max_workers: int = 4, max_queue: int = 128, name: str = "tubedesk-bg"):
-        self._queue: queue.Queue = queue.Queue(maxsize=max(1, max_queue))
-        self._shutdown = threading.Event()
+    def __init__(self, max_workers: int = 4, max_queue: int = 64, name: str = "tubedesk-bg"):
+        self.max_workers = max(1, int(max_workers))
+        self.max_queue = max(0, int(max_queue))
+        self._slots = threading.BoundedSemaphore(self.max_workers + self.max_queue)
         self._lock = threading.Lock()
-        self._threads = []
-        for index in range(max(1, max_workers)):
-            thread = threading.Thread(target=self._worker, name=f"{name}-{index + 1}", daemon=True)
-            thread.start()
-            self._threads.append(thread)
+        self._closed = False
+        self._futures: set[Future] = set()
+        self._executor = ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix=name,
+        )
 
-    def submit(self, fn, *args, **kwargs) -> bool:
-        if not callable(fn) or self._shutdown.is_set():
-            return False
-        try:
-            self._queue.put_nowait((fn, args, kwargs))
-            return True
-        except queue.Full:
-            return False
-
-    def _worker(self):
-        while True:
-            try:
-                job = self._queue.get(timeout=0.2)
-            except queue.Empty:
-                if self._shutdown.is_set():
-                    return
-                continue
-            try:
-                if job is None:
-                    return
-                fn, args, kwargs = job
-                try:
-                    fn(*args, **kwargs)
-                except Exception:
-                    pass
-            finally:
-                self._queue.task_done()
-
-    def shutdown(self, wait: bool = False, cancel_futures: bool = False):
+    def submit(self, fn: Callable, *args, **kwargs) -> Future | None:
+        """Submit a job, returning ``None`` instead of growing an unbounded queue."""
+        if not callable(fn) or not self._slots.acquire(blocking=False):
+            return None
         with self._lock:
-            self._shutdown.set()
-            if cancel_futures:
-                while True:
-                    try:
-                        self._queue.get_nowait()
-                        self._queue.task_done()
-                    except queue.Empty:
-                        break
-        if wait:
-            for thread in self._threads:
-                thread.join()
+            if self._closed:
+                self._slots.release()
+                return None
+            try:
+                future = self._executor.submit(fn, *args, **kwargs)
+            except RuntimeError:
+                self._slots.release()
+                return None
+            self._futures.add(future)
+        future.add_done_callback(self._release_slot)
+        return future
+
+    def _release_slot(self, future: Future) -> None:
+        with self._lock:
+            self._futures.discard(future)
+        self._slots.release()
+
+    @property
+    def pending_count(self) -> int:
+        """Number of submitted jobs that have not finished yet."""
+        with self._lock:
+            return len(self._futures)
+
+    def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._executor.shutdown(wait=wait, cancel_futures=cancel_futures)
 
 
-def run_async(fn, *args, on_done=None, on_error=None, **kwargs):
-    """Run a one-off job in a daemon thread and call an optional callback."""
-    def _runner():
+def run_async(fn, *args, on_done=None, on_error=None, **kwargs) -> Future | None:
+    """Run one bounded task; callbacks must marshal UI work through an app queue."""
+    def runner():
         try:
             result = fn(*args, **kwargs)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
+            logger.exception("Background task failed")
             if on_error:
-                try:
-                    on_error(exc)
-                except Exception:
-                    pass
-            return
+                on_error(exc)
+            return None
         if on_done:
-            try:
-                on_done(result)
-            except Exception:
-                pass
+            on_done(result)
+        return result
 
-    thread = threading.Thread(target=_runner, daemon=True)
-    thread.start()
-    return thread
+    return _shared_pool.submit(runner)
 
 
-def on_ui(widget, fn, *args, **kwargs):
-    """Schedule a Tk update on the UI thread (safe from worker threads)."""
+_shared_pool = BoundedThreadPool(max_workers=2, max_queue=8, name="tubedesk-async")
+
+
+# Compatibility name retained for callers/tests from earlier TubeDesk versions.
+DaemonThreadPool = BoundedThreadPool
+
+
+def on_ui(post: Callable, fn: Callable, *args, **kwargs) -> None:
+    """Queue a callback through the app's thread-safe ``post`` method.
+
+    Do not call ``widget.after`` from worker threads: Tkinter itself is not
+    thread-safe. The callback should be ``app.post`` or an equivalent queue API.
+    """
+    if not callable(post) or not callable(fn):
+        return
     try:
-        widget.after(0, lambda: fn(*args, **kwargs))
+        post(fn, *args, **kwargs)
     except Exception:
-        pass
+        logger.exception("Could not queue a callback for the Tk thread")

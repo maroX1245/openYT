@@ -21,6 +21,7 @@ DEFAULTS = {
     "cookies_browser": "",
     "cookies_file": "",
     "player_client": "",
+    "auto_check_updates": True,
 }
 
 _QUALITIES = {"best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "240p", "144p"}
@@ -58,7 +59,7 @@ def _validate(cfg: dict) -> dict:
     if not isinstance(cfg.get("default_quality"), str) or cfg["default_quality"] not in _QUALITIES:
         cfg["default_quality"] = "1080p"
     cfg["volume"] = _int_in_range(cfg.get("volume"), 80, 0, 100)
-    for key in ("autoplay_next", "auto_start", "first_run", "download_subtitles"):
+    for key in ("autoplay_next", "auto_start", "first_run", "download_subtitles", "auto_check_updates"):
         value = cfg.get(key, DEFAULTS[key])
         cfg[key] = value if isinstance(value, bool) else DEFAULTS[key]
     for key in ("cookies_browser", "cookies_file", "player_client", "subtitle_lang"):

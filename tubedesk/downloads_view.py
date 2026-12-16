@@ -5,11 +5,18 @@ import os
 
 import customtkinter as ctk
 
-from . import utils
-from .downloader import (STATE_CANCELED, STATE_CANCELING, STATE_DONE, STATE_ERROR,
-                         STATE_PAUSED, STATE_QUEUED, STATE_RUNNING)
-from .theme import C, font
 from . import ui as H
+from . import utils
+from .downloader import (
+    STATE_CANCELED,
+    STATE_CANCELING,
+    STATE_DONE,
+    STATE_ERROR,
+    STATE_PAUSED,
+    STATE_QUEUED,
+    STATE_RUNNING,
+)
+from .theme import C, font
 
 
 class DownloadRow(ctk.CTkFrame):
@@ -59,8 +66,8 @@ class DownloadRow(ctk.CTkFrame):
         for w in self.btns.winfo_children():
             w.destroy()
         st = self.task.state
-        mk = lambda text, cmd, kind="subtle", width=64: H.button(
-            self.btns, text, cmd, kind=kind, width=width, height=28, font_size=11)
+        def mk(text, cmd, kind="subtle", width=64):
+            return H.button(self.btns, text, cmd, kind=kind, width=width, height=28, font_size=11)
         if st == STATE_RUNNING:
             mk("Pause", self._pause).pack(side="left", padx=2)
             mk("Cancel", self._cancel).pack(side="left", padx=2)
@@ -310,6 +317,6 @@ class DownloadsView(ctk.CTkFrame):
         self.rebuild()
 
     def apply_theme(self):
+        """Recolor the existing queue in place without rebuilding rows or empty-state widgets."""
         self.configure(fg_color=C.BG)
         self.scroll.configure(fg_color="transparent")
-        self.rebuild()

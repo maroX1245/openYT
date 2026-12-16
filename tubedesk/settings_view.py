@@ -1,17 +1,16 @@
 """Settings view."""
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import customtkinter as ctk
 
 from . import config as config_mod
+from . import ui as H
 from . import utils
 from .downloader import BROWSERS, QUALITIES
 from .player import mpv_available, mpv_status
 from .theme import ACCENTS, C, font
-from . import ui as H
 
 
 class SettingsView(ctk.CTkFrame):
@@ -246,7 +245,7 @@ class SettingsView(ctk.CTkFrame):
         self.app.toast.show("cookies.txt saved", kind="ok")
 
     def _build_about(self):
-        card = self._card("About", 5)
+        card = self._card("About & updates", 5)
         ctk.CTkLabel(card, text=f"TubeDesk v{utils.APP_VERSION}", font=font(13, bold=True),
                      text_color=C.TEXT, anchor="w").grid(row=1, column=0, sticky="w", padx=16, pady=(0, 4))
         ctk.CTkLabel(card, text="A personal YouTube desktop app: search, play, download. Built with Python, "
@@ -256,40 +255,102 @@ class SettingsView(ctk.CTkFrame):
         data_dir = str(utils.app_data_dir())
         ctk.CTkLabel(card, text=f"Data folder: {data_dir}", font=font(11), text_color=C.TEXT_DIM,
                      anchor="w").grid(row=3, column=0, columnspan=3, sticky="w", padx=16, pady=(0, 4))
-        btns = ctk.CTkFrame(card, fg_color="transparent")
-        btns.grid(row=4, column=0, columnspan=3, sticky="w", padx=16, pady=(2, 14))
-        H.button(btns, "📂 Open data folder", lambda: utils.open_in_explorer(data_dir), kind="ghost",
-                 width=140, height=32, font_size=12).pack(side="left", padx=(0, 8))
-        H.button(btns, "🔄 Check updates (yt-dlp)", self._update_ytdlp, kind="ghost",
-                 width=170, height=32, font_size=12).pack(side="left")
 
-    def _update_ytdlp(self):
-        import subprocess
-        self.app.toast.show("Updating yt-dlp in background… (works when running from source)", kind="info")
+        self.auto_update_switch = ctk.CTkSwitch(
+            card, text="Check for TubeDesk updates automatically (about once a day)",
+            progress_color=C.ACCENT,
+            command=self._set_auto_update_check,
+        )
+        if self.app.cfg.get("auto_check_updates", True):
+            self.auto_update_switch.select()
+        else:
+            self.auto_update_switch.deselect()
+        self.auto_update_switch.grid(row=4, column=0, columnspan=3, sticky="w", padx=16, pady=(8, 4))
+
+        self.update_status_lbl = ctk.CTkLabel(
+            card, text="Update status: not checked yet", font=font(11), text_color=C.TEXT_DIM,
+            anchor="w", justify="left", wraplength=680,
+        )
+        self.update_status_lbl.grid(row=5, column=0, columnspan=3, sticky="ew", padx=16, pady=(2, 6))
+
+        update_buttons = ctk.CTkFrame(card, fg_color="transparent")
+        update_buttons.grid(row=6, column=0, columnspan=3, sticky="w", padx=16, pady=(2, 6))
+        self.btn_check_update = H.button(
+            update_buttons, "Check for updates", lambda: self.app.check_for_updates(force=True),
+            kind="ghost", width=148, height=32, font_size=12,
+        )
+        self.btn_check_update.pack(side="left", padx=(0, 8))
+        self.btn_cancel_update = H.button(
+            update_buttons, "Cancel download", self.app.cancel_update_download,
+            kind="ghost", width=128, height=32, font_size=12, state="disabled",
+        )
+        self.btn_cancel_update.pack(side="left", padx=(0, 8))
+        self.btn_update_action = H.button(
+            update_buttons, "Use update", kind="primary", width=144, height=32,
+            font_size=12, state="disabled",
+        )
+        self.btn_update_action.pack(side="left")
+
+        other_buttons = ctk.CTkFrame(card, fg_color="transparent")
+        other_buttons.grid(row=7, column=0, columnspan=3, sticky="w", padx=16, pady=(2, 14))
+        H.button(other_buttons, "📂 Open data folder", lambda: utils.open_in_explorer(data_dir), kind="ghost",
+                 width=140, height=32, font_size=12).pack(side="left", padx=(0, 8))
+        H.button(other_buttons, "Export diagnostics…", self._export_diagnostics, kind="ghost",
+                 width=152, height=32, font_size=12).pack(side="left")
+
+    def _set_auto_update_check(self):
+        enabled = bool(self.auto_update_switch.get())
+        self._save(auto_check_updates=enabled)
+        self.app.toast.show(
+            "Automatic update checks enabled" if enabled else "Automatic update checks disabled",
+            kind="info",
+        )
+        if enabled:
+            self.app.check_for_updates(force=False, automatic=True)
+
+    def set_update_state(self, text: str, *, check_busy=False, download_busy=False,
+                         action_text=None, action=None, action_enabled=False):
         try:
-            if getattr(sys, "frozen", False):
-                self.app.toast.show("Bundled builds: download a new release to update yt-dlp", kind="warn", ms=3500)
-                return
-            subprocess.Popen([sys.executable, "-m", "pip", "install", "-U", "-q", "yt-dlp"])
+            self.update_status_lbl.configure(text=f"Update status: {text}")
+            self.btn_check_update.configure(state="disabled" if check_busy or download_busy else "normal")
+            self.btn_cancel_update.configure(state="normal" if download_busy else "disabled")
+            self.btn_update_action.configure(
+                text=action_text or "Use update",
+                command=action if callable(action) else (lambda: None),
+                state="normal" if action_enabled else "disabled",
+            )
         except Exception:
             pass
 
+    def _export_diagnostics(self):
+        from tkinter import filedialog
+
+        destination = filedialog.asksaveasfilename(
+            title="Export TubeDesk diagnostics",
+            initialfile="TubeDesk-diagnostics.zip",
+            defaultextension=".zip",
+            filetypes=[("ZIP archive", "*.zip")],
+        )
+        if destination:
+            self.app.export_diagnostics(destination)
+
     # ------------------------------------------------------------------
     def on_show(self):
-        pass
+        pending = self.app.updater.pending_update()
+        if pending and self.app._update_download_future is None:
+            kind = pending.get("kind")
+            action_text = "Install update" if kind == "installer" else "Stage portable update"
+            action = self.app.confirm_update_install if kind == "installer" else self.app.confirm_stage_portable_update
+            self.set_update_state(
+                f"Verified TubeDesk {pending.get('version')} update is ready.",
+                action_text=action_text, action=action, action_enabled=True,
+            )
+        elif self.app._update_check_future is None and self.app._update_download_future is None:
+            status = str(self.app.updater.state.get("last_status") or "Not checked yet")
+            self.set_update_state(status)
 
     def apply_theme(self):
+        """Theme colors and selection state update in place; keep Settings controls alive."""
         self.configure(fg_color=C.BG)
         self.scroll.configure(fg_color="transparent")
-        # rebuild everything so colors update
-        for w in self.scroll.winfo_children():
-            try:
-                w.destroy()
-            except Exception:
-                pass
-        self._build_general()
-        self._build_downloads()
-        self._build_player()
-        self._build_appearance()
-        self._build_advanced()
-        self._build_about()
+        self.theme_seg.set("Dark" if self.app.cfg.get("theme", "dark") == "dark" else "Light")

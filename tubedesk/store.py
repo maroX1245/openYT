@@ -29,6 +29,7 @@ class Store:
         raw_queue = q.get("items", []) if isinstance(q, dict) else []
         self._queue: list[dict] = [dict(item) for item in raw_queue if isinstance(item, dict)] \
             if isinstance(raw_queue, list) else []
+        self._revision = 0
 
     # ---------------- history / library ----------------
 
@@ -55,14 +56,43 @@ class Store:
         entry.setdefault("watched", False)
         with self._lock:
             self._entries.append(entry)
+            self._revision += 1
             self._save()
         return entry
+
+    def add_entries(self, entries: list[dict]) -> list[dict]:
+        """Add a batch with one durable write rather than rewriting per item."""
+        created = []
+        timestamp = utils.now_iso()
+        for raw in entries:
+            if not isinstance(raw, dict):
+                continue
+            entry = dict(raw)
+            entry.setdefault("id", new_id())
+            entry.setdefault("created_at", timestamp)
+            entry.setdefault("favorite", False)
+            entry.setdefault("watched_seconds", 0)
+            entry.setdefault("watched", False)
+            created.append(entry)
+        if not created:
+            return []
+        with self._lock:
+            self._entries.extend(created)
+            self._revision += 1
+            self._save()
+        return [dict(entry) for entry in created]
+
+    @property
+    def revision(self) -> int:
+        with self._lock:
+            return self._revision
 
     def update_entry(self, entry_id: str, **fields) -> bool:
         with self._lock:
             for e in self._entries:
                 if e.get("id") == entry_id:
                     e.update(fields)
+                    self._revision += 1
                     self._save()
                     return True
         return False
@@ -72,6 +102,7 @@ class Store:
             for i, e in enumerate(self._entries):
                 if e.get("id") == entry_id:
                     removed = self._entries.pop(i)
+                    self._revision += 1
                     self._save()
                     return removed
         return None
@@ -79,6 +110,7 @@ class Store:
     def clear_history(self):
         with self._lock:
             self._entries = []
+            self._revision += 1
             self._save()
 
     # ---------------- queue persistence ----------------

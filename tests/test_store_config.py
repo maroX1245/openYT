@@ -21,6 +21,24 @@ def test_store_persists_history_favorites_progress_and_queue(tmp_path):
     assert reopened.entries() == []
 
 
+def test_store_add_entries_persists_once_and_advances_revision(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    save_calls = []
+    original_save = store._save
+
+    def count_save():
+        save_calls.append(True)
+        original_save()
+
+    monkeypatch.setattr(store, "_save", count_save)
+    added = store.add_entries([{"video_id": f"{index:011d}", "title": f"Item {index}"}
+                               for index in range(150)])
+    assert len(added) == 150
+    assert len(store.entries()) == 150
+    assert store.revision == 1
+    assert save_calls == [True]
+
+
 def test_store_recovers_from_malformed_json_shapes(tmp_path):
     utils.write_json(tmp_path / "history.json", {"entries": "not a list"})
     utils.write_json(tmp_path / "queue.json", {"items": {"bad": "shape"}})
@@ -59,3 +77,109 @@ def test_theme_switches_palettes_and_accent():
     theme.apply("dark", "Red")
     assert theme.C.MODE == "dark"
     assert theme.C.BG == theme.DARK["BG"]
+
+
+def test_theme_recolors_widget_tree_without_replacing_widgets():
+    class FakeWidget:
+        def __init__(self, **options):
+            self.options = dict(options)
+            self.children = []
+
+        def configure(self, **options):
+            self.options.update(options)
+
+        def cget(self, option):
+            return self.options[option]
+
+        def winfo_children(self):
+            return self.children
+
+    theme.apply("dark", "Red")
+    old = theme.snapshot()
+    root = FakeWidget(fg_color=theme.C.BG)
+    child = FakeWidget(
+        fg_color=theme.C.CARD, text_color=theme.C.TEXT,
+        hover_color=theme.C.CARD_HOVER,
+    )
+    accent = FakeWidget(text_color=theme.C.ACCENT)
+    root.children.extend((child, accent))
+    identities = (id(root), id(child), id(accent))
+
+    theme.apply("light", "Blue")
+    stats = {}
+    changed = theme.recolor_widget_tree(root, old, theme.snapshot(), stats=stats)
+
+    assert changed >= 5
+    assert stats["widgets_visited"] == 3
+    assert stats["color_cget_calls"] == 3 * len(theme._COLOR_OPTIONS)
+    assert stats["configure_calls"] >= 2
+    assert stats["widget_classes"]["FakeWidget"]["widgets_visited"] == 3
+    assert stats["cget_seconds"] >= 0
+    assert stats["configure_seconds"] >= 0
+    assert child.options["fg_color"] == theme.C.CARD
+    assert child.options["text_color"] == theme.C.TEXT
+    assert child.options["hover_color"] == theme.C.CARD_HOVER
+    assert accent.options["text_color"] == theme.C.ACCENT
+    assert identities == (id(root), id(child), id(accent))
+    theme.apply("dark", "Red")
+
+
+def test_theme_appearance_redraws_are_batched_and_hidden_widgets_can_be_deferred():
+    class FakeMisc:
+        idle_calls = 0
+
+        def update_idletasks(self):
+            type(self).idle_calls += 1
+
+    class FakeWidget(FakeMisc):
+        def __init__(self):
+            self.draw_calls = 0
+            self.mode = None
+
+        def _draw(self):
+            self.draw_calls += 1
+
+        def on_appearance_mode(self, mode):
+            self.mode = mode
+            self._draw()
+            self.update_idletasks()
+
+    widget = FakeWidget()
+    callback = widget.on_appearance_mode
+
+    def measured_callback(mode):
+        return callback(mode)
+
+    measured_callback._theme_original_callback = callback
+    tracker = type("Tracker", (), {"callback_list": [measured_callback]})
+    original_idle_update = FakeMisc.update_idletasks
+    deferred = {}
+
+    with theme.batch_appearance_redraws(
+        tracker,
+        defer_redraw=lambda owner: "library" if owner is widget else None,
+        deferred_draws=deferred,
+        tk_misc=FakeMisc,
+    ) as stats:
+        measured_callback("Light")
+        assert widget.draw_calls == 0
+        assert FakeMisc.idle_calls == 0
+
+    assert widget.mode == "Light"
+    assert widget.draw_calls == 0
+    assert stats["widgets_with_deferred_draw"] == 1
+    assert stats["idle_updates_deferred"] == 1
+    assert stats["hidden_draws_deferred"] == 1
+    assert FakeMisc.update_idletasks is original_idle_update
+    owner_ref, draw_ref = deferred["library"][id(widget)]
+    assert owner_ref() is widget
+    draw = draw_ref()
+    assert draw is not None
+    draw()
+    assert widget.draw_calls == 1
+
+    with theme.batch_appearance_redraws(tracker, tk_misc=FakeMisc) as visible_stats:
+        measured_callback("Dark")
+    assert widget.mode == "Dark"
+    assert widget.draw_calls == 2
+    assert visible_stats["draws_flushed"] == 1

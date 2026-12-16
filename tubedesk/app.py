@@ -1,12 +1,16 @@
 """TubeDesk main window."""
 from __future__ import annotations
 
+import gc
 import json
+import logging
 import os
 import queue
 import subprocess
 import sys
+import threading
 import time
+from functools import partial
 from pathlib import Path
 
 import customtkinter as ctk
@@ -14,18 +18,44 @@ from PIL import Image
 
 from . import config as config_mod
 from . import service, theme, utils
+from . import ui as ui_helpers
+from .downloader import (
+    STATE_DONE,
+    STATE_ERROR,
+    STATE_PAUSED,
+    STATE_QUEUED,
+    STATE_RUNNING,
+    DownloadManager,
+    DownloadTask,
+)
 from .downloads_view import DownloadsView
-from .downloader import (STATE_DONE, STATE_ERROR, STATE_PAUSED, STATE_QUEUED, STATE_RUNNING,
-                         DownloadManager, DownloadTask)
 from .library_view import LibraryView
+from .logging_setup import configure_logging, export_diagnostic_report
+from .notifications import (
+    create_native_toast_activation_host,
+    is_update_toast_activation,
+    unregister_native_toast_identity,
+    update_toast_tag,
+)
 from .player import PlayerBackend, mpv_available
 from .search_view import SearchView
 from .settings_view import SettingsView
 from .store import Store
 from .theme import C, font
 from .ui import Toast, button
-from . import ui as ui_helpers
+from .updater import (
+    ReleaseAsset,
+    UpdateCanceled,
+    UpdateError,
+    UpdateManager,
+    download_asset,
+    installation_type,
+    stage_portable_update,
+    verify_download,
+)
 from .workers import DaemonThreadPool
+
+logger = logging.getLogger(__name__)
 
 APP_TITLE = "TubeDesk"
 
@@ -40,6 +70,7 @@ NAV = [
 class TubeDeskApp(ctk.CTk):
     def __init__(self):
         utils.configure_windows_app()
+        configure_logging()
         super().__init__()
         self.cfg = config_mod.load_config()
         theme.apply(self.cfg.get("theme", "dark"), self.cfg.get("accent", "Red"))
@@ -51,11 +82,25 @@ class TubeDeskApp(ctk.CTk):
         self.player = PlayerBackend()
         self.toast = Toast(self)
         self._background_pool = DaemonThreadPool(max_workers=4, max_queue=128, name="td-ui-work")
+        self.updater = UpdateManager(utils.APP_VERSION)
+        self._update_check_future = None
+        self._update_download_future = None
+        self._update_cancel_event: threading.Event | None = None
+        self._update_release = None
+        self._update_notification = None
+        self._native_toast_activation_pending = False
+        self._native_toast_host = None
+        self._staged_portable_path: Path | None = None
 
         self._ui_queue: queue.Queue = queue.Queue()
+        self._ui_lock = threading.Lock()
+        self._ui_coalesced: dict[object, tuple] = {}
+        self._theme_windows = []
+        self._theme_deferred_draws = {}
         self._closing = False
         self._close_requested = False
         self._close_prompt_open = False
+        self._init_native_toast_activation()
 
         # now-playing state
         self._current_entry: dict | None = None
@@ -82,7 +127,9 @@ class TubeDeskApp(ctk.CTk):
         # updates onto the UI thread. Saved in-flight tasks resume after a restart.
         self.manager.set_callbacks(
             on_change=self._handle_queue_change,
-            on_progress=lambda task: self.post(self._refresh_download_row, task.id),
+            on_progress=lambda task: self.post(
+                self._refresh_download_row, task.id, _coalesce=f"download-progress:{task.id}"
+            ),
             on_finished=lambda task: self.post(self._on_task_finished, task),
         )
         self._restore_queue()
@@ -188,98 +235,164 @@ class TubeDeskApp(ctk.CTk):
         self.apply_theme()
 
     def apply_theme(self):
-        """Apply theme/accent. Tk widgets keep creation-time colors, so the shell is rebuilt."""
-        if self._theater is not None:
-            self._close_theater()
+        """Recolor existing widgets in place, preserving views, playback, and dialogs."""
+        started = time.perf_counter()
+        profile_enabled = bool(os.environ.get("TUBEDESK_SMOKE_REPORT"))
+        profile = {}
+
+        palette_started = time.perf_counter()
+        previous = theme.snapshot()
         theme.apply(self.cfg.get("theme", "dark"), self.cfg.get("accent", "Red"))
-        ctk.set_appearance_mode("dark" if C.MODE == "dark" else "light")
-        self.configure(fg_color=C.BG)
+        current = theme.snapshot()
+        if profile_enabled:
+            profile["palette_prepare_seconds"] = time.perf_counter() - palette_started
 
-        # --- rebuild sidebar
-        for w in self.sidebar.winfo_children():
-            try:
-                w.destroy()
-            except Exception:
-                pass
-        self._rebuild_sidebar()
+        tracker = getattr(ctk, "AppearanceModeTracker", None)
+        appearance_callback_count = 0
+        appearance_image_callback_count = 0
+        if profile_enabled:
+            callbacks = tuple(getattr(tracker, "callback_list", ()) or ())
+            appearance_callback_count = len(callbacks)
+            appearance_image_callback_count = sum(
+                getattr(callback, "_theme_image_callback", None)
+                if hasattr(callback, "_theme_image_callback")
+                else isinstance(getattr(getattr(callback, "__self__", None), "_image", None), ctk.CTkImage)
+                for callback in callbacks
+            )
 
-        # --- rebuild player bar (keep player state, re-bind the render window)
-        for w in self.playerbar.winfo_children():
-            try:
-                w.destroy()
-            except Exception:
-                pass
-        self._rebuild_playerbar()
-        if self._player_ok():
-            try:
-                self.video_canvas.update_idletasks()
-                self.player._player.wid = self.video_canvas.winfo_id()
-                self.player.set_volume(float(self.volume_slider.get()))
-            except Exception:
-                pass
-        if self._current_entry:
-            self._update_now_playing(self._current_entry)
-            try:
-                if self._player_ok() and self._duration:
-                    self.seek_slider.configure(to=max(self._duration, 1))
-                    self.seek_slider.set(self.player.get_time())
-                    self.time_now.configure(text=utils.human_duration(self.player.get_time()))
-            except Exception:
-                pass
+        view_ids = {id(view): name for name, view in self._views.items()}
 
-        # --- rebuild views while keeping the user's current search/library state
-        current = getattr(self, "_current_view", "search")
-        old_search = self._views.get("search")
-        old_library = self._views.get("library")
-        search_state = None
-        if old_search is not None:
-            try:
-                search_state = {
-                    "query": old_search.entry.get(),
-                    "results": [dict(item) for item in old_search._results],
-                    "parsed": dict(getattr(old_search, "_last_parsed", {"type": "search"})),
-                    "render_limit": getattr(old_search, "_render_limit", 24),
-                    "loading": bool(old_search._loading),
-                }
-            except Exception:
-                search_state = None
-        library_state = None
-        if old_library is not None:
-            try:
-                library_state = {"filter": old_library._filter, "query": old_library.search_entry.get()}
-            except Exception:
-                library_state = None
-        for view in list(self._views.values()):
-            try:
-                if hasattr(view, "shutdown"):
-                    view.shutdown()
-                view.destroy()
-            except Exception:
-                pass
-        self._views = {}
-        self._build_views()
-        if search_state:
-            search = self._views["search"]
-            query = search_state["query"]
-            if query:
-                search.entry.insert(0, query)
-            search._render_limit = search_state["render_limit"]
-            if search_state["results"]:
-                search._on_results(
-                    search._search_generation, search_state["results"], search_state["parsed"], None,
-                    preserve_limit=True,
-                )
-            elif query and search_state["loading"]:
-                search.do_search()
-        if library_state:
-            library = self._views["library"]
-            library._filter = library_state["filter"]
-            library._query = library_state["query"].strip().lower()
-            if library_state["query"]:
-                library.search_entry.insert(0, library_state["query"])
-            library.refresh(keep_scroll=True)
-        self.show_view(current)
-        self._refresh_status()
+        def hidden_view_for_widget(widget):
+            current_widget = widget
+            while current_widget is not None:
+                page = view_ids.get(id(current_widget))
+                if page is not None:
+                    return page if page != self._current_view else None
+                current_widget = getattr(current_widget, "master", None)
+            return None
+
+        deferred_draws = {}
+        with theme.batch_appearance_redraws(
+            tracker, defer_redraw=hidden_view_for_widget, deferred_draws=deferred_draws,
+        ) as redraw_profile:
+            appearance_started = time.perf_counter()
+            ctk.set_appearance_mode("dark" if C.MODE == "dark" else "light")
+            if profile_enabled:
+                profile["customtk_appearance_seconds"] = time.perf_counter() - appearance_started
+                profile["appearance_callback_count"] = appearance_callback_count
+                profile["appearance_image_callback_count"] = appearance_image_callback_count
+
+            tree_stats = {} if profile_enabled else None
+            recolor_started = time.perf_counter()
+            changed = theme.recolor_widget_tree(self, previous, current, stats=tree_stats)
+            if profile_enabled:
+                profile["widget_tree_recolor_seconds"] = time.perf_counter() - recolor_started
+                profile["widget_tree"] = tree_stats
+
+            # These shell containers are ambiguous in the light palette (white
+            # is shared by cards, the sidebar, and panels); retain their roles.
+            shell_widget_times = {}
+            shell_started = time.perf_counter()
+            self.configure(fg_color=C.BG)
+            shell_widget_times["root"] = time.perf_counter() - shell_started
+            shell_started = time.perf_counter()
+            self.sidebar.configure(fg_color=C.SIDEBAR)
+            shell_widget_times["sidebar"] = time.perf_counter() - shell_started
+            shell_started = time.perf_counter()
+            self.content.configure(fg_color=C.BG)
+            shell_widget_times["content"] = time.perf_counter() - shell_started
+            shell_started = time.perf_counter()
+            self.playerbar.configure(fg_color=C.SIDEBAR)
+            shell_widget_times["playerbar"] = time.perf_counter() - shell_started
+            if profile_enabled:
+                profile["shell_configuration_seconds"] = sum(shell_widget_times.values())
+                profile["shell_widget_seconds"] = shell_widget_times
+
+            view_timings = {}
+            for name, view in self._views.items():
+                view_started = time.perf_counter()
+                try:
+                    apply_view_theme = getattr(view, "apply_theme", None)
+                    if callable(apply_view_theme):
+                        apply_view_theme()
+                    else:
+                        view.configure(fg_color=C.BG)
+                except Exception:
+                    logger.debug("Could not recolor a view container", exc_info=True)
+                finally:
+                    if profile_enabled:
+                        view_timings[name] = time.perf_counter() - view_started
+            if profile_enabled:
+                profile["view_apply_seconds"] = view_timings
+
+            # Theater is a separate toplevel; keep it open and preserve mpv's canvas.
+            theater_started = time.perf_counter()
+            theater_tree_stats = {} if profile_enabled else None
+            if self._theater is not None:
+                try:
+                    changed += theme.recolor_widget_tree(
+                        self._theater, previous, current, stats=theater_tree_stats,
+                    )
+                    self._theater.configure(fg_color=C.BG)
+                    if getattr(self, "_theater_bar", None) is not None:
+                        self._theater_bar.configure(fg_color=C.SIDEBAR)
+                except Exception:
+                    logger.debug("Could not recolor the theater window", exc_info=True)
+            if profile_enabled:
+                profile["theater_recolor_seconds"] = time.perf_counter() - theater_started
+                profile["theater_widget_tree"] = theater_tree_stats
+
+            auxiliary_started = time.perf_counter()
+            active_windows = []
+            auxiliary_tree_stats = []
+            for window in self._theme_windows:
+                try:
+                    if window.winfo_exists():
+                        window_stats = {} if profile_enabled else None
+                        changed += theme.recolor_widget_tree(
+                            window, previous, current, stats=window_stats,
+                        )
+                        if profile_enabled:
+                            auxiliary_tree_stats.append(window_stats)
+                        window.configure(fg_color=C.BG)
+                        active_windows.append(window)
+                except Exception:
+                    logger.debug("Could not recolor an auxiliary window", exc_info=True)
+            self._theme_windows = active_windows
+            if profile_enabled:
+                profile["auxiliary_window_recolor_seconds"] = time.perf_counter() - auxiliary_started
+                profile["auxiliary_widget_trees"] = auxiliary_tree_stats
+
+            status_started = time.perf_counter()
+            self._update_theme_btn()
+            theme_button_seconds = time.perf_counter() - status_started
+            status_started = time.perf_counter()
+            self._mark_nav(getattr(self, "_current_view", "search"))
+            navigation_seconds = time.perf_counter() - status_started
+            status_started = time.perf_counter()
+            self._refresh_status()
+            status_seconds = time.perf_counter() - status_started
+
+        for page, draws in deferred_draws.items():
+            self._theme_deferred_draws.setdefault(page, {}).update(draws)
+        if profile_enabled:
+            profile["deferred_redraw_count"] = redraw_profile["hidden_draws_deferred"]
+            profile["visible_redraw_count"] = redraw_profile["draws_flushed"]
+            profile["deferred_idle_update_count"] = redraw_profile["idle_updates_deferred"]
+            profile["view_apply_seconds"] = view_timings
+            profile["appearance_redraw_failures"] = redraw_profile["draw_failures"]
+
+        elapsed = time.perf_counter() - started
+        if profile_enabled:
+            profile["theme_button_seconds"] = theme_button_seconds
+            profile["navigation_seconds"] = navigation_seconds
+            profile["status_refresh_seconds"] = status_seconds
+            profile["navigation_status_seconds"] = theme_button_seconds + navigation_seconds + status_seconds
+            profile["total_seconds"] = elapsed
+            profile["recolored_properties_including_auxiliary"] = changed
+        self._last_theme_profile = profile
+        logger.info("Theme switch: mode=%s recolored_properties=%d elapsed=%.3fs",
+                    C.MODE, changed, elapsed)
 
     # ------------------------------------------------------------------ content
     def _build_content(self):
@@ -318,6 +431,26 @@ class TubeDeskApp(ctk.CTk):
             self._views[key].on_show()
         except Exception:
             pass
+        self._flush_deferred_theme_draws(key)
+
+    def _flush_deferred_theme_draws(self, key):
+        """Redraw a page's existing widgets once when a themed view is revealed."""
+        pending = getattr(self, "_theme_deferred_draws", {}).pop(key, {})
+        flushed = 0
+        failures = 0
+        for widget_ref, draw_ref in pending.values():
+            try:
+                widget = widget_ref()
+                draw = draw_ref()
+                if widget is not None and draw is not None and widget.winfo_exists():
+                    draw()
+                    flushed += 1
+            except Exception:
+                failures += 1
+                logger.debug("Could not flush a deferred theme redraw", exc_info=True)
+        result = {"page": key, "pending": len(pending), "flushed": flushed, "failures": failures}
+        self._theme_last_deferred_flush = result
+        return result
 
     # ------------------------------------------------------------------ player bar
     def _build_playerbar(self):
@@ -405,7 +538,7 @@ class TubeDeskApp(ctk.CTk):
                 if ok:
                     self.player.set_volume(float(self.cfg.get("volume", 80)))
                     self.player.on("eof", lambda reason=None: self.post(self._on_eof))
-                    self.player.on("time", lambda t: self.post(self._on_time, t))
+                    self.player.on("time", lambda t: self.post(self._on_time, t, _coalesce="player-time"))
                     self.player.on("duration", lambda d: self.post(self._on_duration, d))
                     self.player.on("pause", lambda p: self.post(self._on_pause_state, p))
                     self.player.on("loaded", lambda: self.post(self._on_loaded))
@@ -749,7 +882,8 @@ class TubeDeskApp(ctk.CTk):
         canvas = tk.Canvas(win, bg="#000000", highlightthickness=0, bd=0)
         canvas.grid(row=0, column=0, sticky="nsew")
 
-        bar = ctk.CTkFrame(win, fg_color="#111111", corner_radius=0, height=56)
+        bar = ctk.CTkFrame(win, fg_color=C.SIDEBAR, corner_radius=0, height=56)
+        self._theater_bar = bar
         bar.grid(row=1, column=0, sticky="ew")
         bar.grid_propagate(False)
         bar.grid_columnconfigure(3, weight=1)
@@ -798,6 +932,7 @@ class TubeDeskApp(ctk.CTk):
     def _close_theater(self):
         win = self._theater
         self._theater = None
+        self._theater_bar = None
         if win is not None:
             try:
                 win.destroy()
@@ -925,46 +1060,73 @@ class TubeDeskApp(ctk.CTk):
         self.bind_all("<Up>", on_up, add="+")
         self.bind_all("<Down>", on_down, add="+")
 
-    def post(self, fn, *args):
-        """Thread-safe: queue fn(*args) to run on the Tk thread."""
-        if self._closing or self._close_requested:
+    def post(self, fn, *args, _coalesce=None, **kwargs):
+        """Thread-safe UI-thread handoff; optional keys replace stale pending work."""
+        if self._closing or self._close_requested or not callable(fn):
             return
-        self._ui_queue.put((fn, args))
+        try:
+            if _coalesce is None:
+                self._ui_queue.put(("call", fn, args, kwargs))
+                return
+            with self._ui_lock:
+                already_queued = _coalesce in self._ui_coalesced
+                self._ui_coalesced[_coalesce] = (fn, args, kwargs)
+                if not already_queued:
+                    self._ui_queue.put(("coalesced", _coalesce))
+        except Exception:
+            logger.exception("Could not enqueue a UI callback")
 
     def _pump(self):
         if self._closing or self._close_requested:
             return
         try:
             for _ in range(200):
-                try:
-                    fn, args = self._ui_queue.get_nowait()
-                except queue.Empty:
+                if self._closing or self._close_requested:
                     break
                 try:
-                    fn(*args)
+                    item = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item[0] == "coalesced":
+                    with self._ui_lock:
+                        callback = self._ui_coalesced.pop(item[1], None)
+                    if callback is None:
+                        continue
+                    fn, args, kwargs = callback
+                else:
+                    _kind, fn, args, kwargs = item
+                try:
+                    fn(*args, **kwargs)
                 except Exception:
-                    pass
+                    logger.exception("UI callback failed: %s", getattr(fn, "__qualname__", repr(fn)))
         finally:
-            # periodic watch-position save (every ~15s)
-            now = time.time()
-            if self._current_entry and now - getattr(self, "_last_save", 0) > 15 and self._player_ok():
-                self._last_save = now
-                t = self.player.get_time()
-                if t and t > 3:
+            # A callback can initiate shutdown and destroy the root while this
+            # pump is on the stack. Never touch widgets or schedule another Tk
+            # callback after that transition.
+            if not self._closing and not self._close_requested:
+                # periodic watch-position save (every ~15s)
+                now = time.time()
+                if self._current_entry and now - getattr(self, "_last_save", 0) > 15 and self._player_ok():
+                    self._last_save = now
+                    t = self.player.get_time()
+                    if t and t > 3:
+                        try:
+                            self.store.update_entry(self._current_entry.get("id"),
+                                                    watched_seconds=int(t))
+                        except Exception:
+                            pass
+                # sync theater slider
+                if self._theater is not None and self._player_ok() and not self._seeking:
                     try:
-                        self.store.update_entry(self._current_entry.get("id"),
-                                                watched_seconds=int(t))
+                        t = self.player.get_time()
+                        self._theater_slider.set(min(t, max(self._duration, 1)))
+                        self._theater_time_ref.configure(text=utils.human_duration(t))
                     except Exception:
                         pass
-            # sync theater slider
-            if self._theater is not None and self._player_ok() and not self._seeking:
                 try:
-                    t = self.player.get_time()
-                    self._theater_slider.set(min(t, max(self._duration, 1)))
-                    self._theater_time_ref.configure(text=utils.human_duration(t))
+                    self.after(80, self._pump)
                 except Exception:
-                    pass
-            self.after(80, self._pump)
+                    logger.debug("Could not schedule another UI event pump", exc_info=True)
 
     # ------------------------------------------------------------------ startup & close
     def _first_run_checks(self):
@@ -972,10 +1134,406 @@ class TubeDeskApp(ctk.CTk):
         try:
             utils.ensure_dir(self.cfg.get("download_dir") or utils.default_download_dir())
         except Exception:
-            pass
+            logger.exception("Could not create the configured download directory")
         if not mpv_available() and sys.platform == "win32":
             # On Windows the release bundles mpv-2.dll; if missing, tell the user once.
             self.toast.show("Player engine (mpv-2.dll) not found — using external player", kind="warn", ms=4200)
+        if (self.cfg.get("auto_check_updates", True)
+                and os.environ.get("TUBEDESK_DISABLE_AUTO_UPDATE_CHECK") != "1"):
+            self.check_for_updates(force=False, automatic=True)
+
+    def _set_update_ui(self, text: str, *, check_busy=False, download_busy=False,
+                       action_text: str | None = None, action=None, action_enabled=False):
+        try:
+            view = self._views.get("settings")
+            if view is not None:
+                view.set_update_state(
+                    text, check_busy=check_busy, download_busy=download_busy,
+                    action_text=action_text, action=action, action_enabled=action_enabled,
+                )
+        except Exception:
+            logger.debug("Could not update the Settings updater controls", exc_info=True)
+
+    def _update_install_type(self) -> str:
+        if sys.platform != "win32":
+            return "source"
+        return installation_type()
+
+    def _init_native_toast_activation(self):
+        if sys.platform != "win32" or self._update_install_type() != "installer":
+            return
+        icon_path = Path(utils.resource_path("assets/icon.ico"))
+        self._native_toast_host = create_native_toast_activation_host(
+            self._on_native_toast_activated,
+            executable=sys.executable,
+            icon_path=icon_path,
+        )
+        if self._native_toast_host is None:
+            logger.info("Installed Windows toast activation is unavailable; update notices will use the in-app UI")
+
+    def _on_native_toast_activated(self, event):
+        # The activation event can arrive while host initialization is finishing,
+        # before create_native_toast_activation_host() returns and stores its handle.
+        if not is_update_toast_activation(event):
+            return
+        self.post(self._handle_native_toast_activation, _coalesce="native-update-activation")
+
+    def _handle_native_toast_activation(self):
+        if self._close_requested or self._closing:
+            return
+        self._native_toast_activation_pending = True
+        try:
+            self.deiconify()
+            self.lift()
+            self.focus_force()
+        except Exception:
+            logger.debug("Could not foreground TubeDesk after a notification activation", exc_info=True)
+        self.show_view("settings")
+        check = self._update_check_future
+        if check is None or check.done():
+            self.check_for_updates(force=True, automatic=True)
+
+    def check_for_updates(self, *, force=True, automatic=False):
+        """Start a non-blocking GitHub Releases check and report only validated metadata."""
+        if self._close_requested or self._closing:
+            return
+        existing = self._update_check_future
+        if existing is not None and not existing.done():
+            if not automatic:
+                self.toast.show("Update check is already running", kind="info")
+            return
+        self._set_update_ui("Checking GitHub Releases…", check_busy=True)
+
+        def work():
+            try:
+                release = self.updater.check_for_updates(force=force)
+                self.post(self._on_update_check, release, automatic, None,
+                          _coalesce="update-check-result")
+            except Exception as exc:
+                logger.exception("GitHub Releases update check failed")
+                self.post(self._on_update_check, None, automatic, exc,
+                          _coalesce="update-check-result")
+
+        future = self.submit_background(work)
+        self._update_check_future = future
+        if future is None:
+            activated = self._native_toast_activation_pending
+            self._native_toast_activation_pending = False
+            self._set_update_ui("Background workers are busy; try again shortly.")
+            if not automatic or activated:
+                self.toast.show("Couldn't start the update check", kind="warn")
+
+    def _on_update_check(self, release, automatic: bool, error):
+        self._update_check_future = None
+        activated = self._native_toast_activation_pending
+        self._native_toast_activation_pending = False
+        if error is not None:
+            message = utils.clean_error(error)
+            logger.info("Update check failed: %s", type(error).__name__)
+            self._set_update_ui(f"Update check failed · {message}")
+            if not automatic or activated:
+                self.toast.show(f"Update check failed: {message}", kind="warn", ms=4200)
+            return
+        if release is None:
+            state = self.updater.state
+            status = str(state.get("last_status") or "No new release information.")
+            self._set_update_ui(status)
+            if activated:
+                self.toast.show("This TubeDesk update is no longer available.", kind="info", ms=4200)
+            return
+
+        self._update_release = release
+        if self.updater.update_available(release):
+            install_kind = self._update_install_type()
+            can_download = install_kind in ("installer", "portable")
+            status = f"Update available · TubeDesk {release.version}"
+            pending = self.updater.pending_update() if can_download else None
+            pending_for_release = bool(
+                pending and pending.get("version") == release.version
+                and pending.get("kind") == install_kind
+            )
+            if not can_download:
+                status += " · use the official release page to update this build"
+                action_text = "View release"
+                action = partial(self._open_release_page, release)
+            elif pending_for_release:
+                action_text = "Install update" if install_kind == "installer" else "Stage portable update"
+                action = self.confirm_update_install if install_kind == "installer" else self.confirm_stage_portable_update
+            else:
+                action_text = "Download update"
+                action = partial(self.confirm_update_download, release)
+            self._set_update_ui(status, action_text=action_text, action=action, action_enabled=True)
+            if activated:
+                if pending_for_release:
+                    action()
+                elif can_download:
+                    self.confirm_update_download(release)
+                else:
+                    self._open_release_page(release)
+                return
+            show_notice = not automatic or not self.updater.was_notified(release.version)
+            if show_notice:
+                self.updater.remember_notification(release.version)
+                self._show_update_notification(release, can_download=can_download)
+        else:
+            self._set_update_ui(f"TubeDesk is up to date · v{utils.APP_VERSION}")
+            if not automatic or activated:
+                message = "This TubeDesk update is no longer available." if activated else "TubeDesk is up to date"
+                self.toast.show(message, kind="info" if activated else "ok")
+
+    def _show_update_notification(self, release, *, can_download: bool):
+        old = self._update_notification
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                logger.debug("Could not close an earlier update notification", exc_info=True)
+        if can_download:
+            action = partial(self.confirm_update_download, release)
+            action_text = "Download Update"
+        else:
+            action = partial(self._open_release_page, release)
+            action_text = "View Release"
+        try:
+            self._update_notification = ui_helpers.UpdateNotification(
+                self, utils.APP_VERSION, release, action,
+                on_later=lambda version=release.version: self.updater.remember_notification(version, dismissed=True),
+                action_text=action_text,
+            )
+        except Exception:
+            self._update_notification = None
+            logger.exception("Could not display native or in-app update notification")
+            self.toast.show(f"TubeDesk {release.version} update available", kind="info", ms=5000)
+
+    def _open_release_page(self, release=None):
+        import webbrowser
+
+        url = str(getattr(release, "html_url", "") or utils.REPO_URL + "/releases")
+        release_root = utils.REPO_URL + "/releases"
+        if url == release_root or url.startswith(release_root + "/"):
+            webbrowser.open(url)
+        else:
+            webbrowser.open(release_root)
+
+    def confirm_update_download(self, release=None):
+        release = release or self._update_release or self.updater.release
+        if release is None:
+            self.toast.show("Check for updates before downloading", kind="warn")
+            return
+        install_kind = self._update_install_type()
+        if install_kind not in ("installer", "portable"):
+            self._open_release_page(release)
+            return
+        try:
+            asset = release.asset_for(install_kind)
+        except UpdateError as exc:
+            self.toast.show(str(exc), kind="error", ms=4200)
+            return
+        message = (
+            f"Download TubeDesk {release.version} ({utils.human_size(asset.size)}) from the official GitHub release?\n\n"
+            f"Published SHA-256: {asset.sha256}\n\n"
+            "The download will use HTTPS and will not be run or replace files automatically. "
+            "TubeDesk will verify this digest before making the update available."
+        )
+        ui_helpers.confirm_dialog(
+            self, "Download verified update?", message,
+            lambda: self._start_update_download(release, asset, install_kind),
+            yes_text="Download", danger=False,
+        )
+
+    def _start_update_download(self, release, asset: ReleaseAsset, install_kind: str):
+        if self._update_download_future is not None and not self._update_download_future.done():
+            self.toast.show("An update download is already running", kind="info")
+            return
+        cancel_event = threading.Event()
+        self._update_cancel_event = cancel_event
+        self._set_update_ui(f"Downloading {asset.name} · 0%", download_busy=True)
+
+        def progress(downloaded, total):
+            percent = int(downloaded * 100 / total) if total else 0
+            self.post(self._update_download_progress, downloaded, total, percent,
+                      _coalesce="update-download-progress")
+
+        def work():
+            try:
+                path = download_asset(
+                    asset, tag_name=release.tag_name, install_type=install_kind,
+                    cancel_event=cancel_event, progress_callback=progress,
+                )
+                self.updater.record_download(release, asset, install_kind, path)
+                self.post(self._on_update_downloaded, release, asset, install_kind, path,
+                          _coalesce="update-download-result")
+            except UpdateCanceled as exc:
+                self.post(self._on_update_download_error, exc, _coalesce="update-download-result")
+            except Exception as exc:
+                logger.exception("Verified update download failed")
+                self.post(self._on_update_download_error, exc, _coalesce="update-download-result")
+
+        future = self.submit_background(work)
+        self._update_download_future = future
+        if future is None:
+            self._update_cancel_event = None
+            self._set_update_ui("Background workers are busy; try again shortly.")
+            self.toast.show("Couldn't start the update download", kind="warn")
+
+    def _update_download_progress(self, downloaded: int, total: int, percent: int):
+        self._set_update_ui(
+            f"Downloading update · {percent}% ({utils.human_size(downloaded)} / {utils.human_size(total)})",
+            download_busy=True,
+        )
+
+    def _on_update_downloaded(self, release, asset, install_kind, path: Path):
+        self._update_download_future = None
+        self._update_cancel_event = None
+        if install_kind == "installer":
+            status = f"Verified TubeDesk {release.version} installer is ready. It will run only after confirmation."
+            action_text, action = "Install update", self.confirm_update_install
+        else:
+            status = f"Verified TubeDesk {release.version} portable ZIP is ready. Stage it for manual replacement."
+            action_text, action = "Stage portable update", self.confirm_stage_portable_update
+        self._set_update_ui(status, action_text=action_text, action=action, action_enabled=True)
+        self.toast.show("Update downloaded and SHA-256 verified", kind="ok", ms=4000)
+        logger.info("Verified update downloaded: version=%s kind=%s size=%d", release.version, install_kind, path.stat().st_size)
+
+    def _on_update_download_error(self, error):
+        self._update_download_future = None
+        self._update_cancel_event = None
+        if isinstance(error, UpdateCanceled):
+            message = "Update download canceled"
+            kind = "info"
+        else:
+            message = utils.clean_error(error)
+            kind = "error"
+        self._set_update_ui(message)
+        self.toast.show(message, kind=kind, ms=4200)
+
+    def cancel_update_download(self):
+        event = self._update_cancel_event
+        if event is not None:
+            event.set()
+            self._set_update_ui("Canceling update download…", download_busy=True)
+
+    def _fresh_asset_for_pending(self, pending: dict) -> ReleaseAsset:
+        release = self.updater.check_latest_uncached()
+        if release.version != pending.get("version") or not self.updater.update_available(release):
+            raise UpdateError("The saved update is no longer the latest version. Check for updates and download it again.")
+        kind = str(pending.get("kind") or "")
+        asset = release.asset_for(kind)
+        if (asset.name != pending.get("asset_name") or asset.size != int(pending.get("size") or 0)
+                or asset.sha256 != pending.get("sha256")):
+            raise UpdateError("The saved update does not match the latest official release metadata.")
+        return asset
+
+    def confirm_update_install(self):
+        pending = self.updater.pending_update()
+        if not pending or pending.get("kind") != "installer":
+            self.toast.show("No verified installer update is ready", kind="warn")
+            return
+        if sys.platform != "win32" or self._update_install_type() != "installer":
+            self.toast.show("This verified installer can only be run from its Windows installation", kind="warn")
+            return
+        message = (
+            f"Launch the verified TubeDesk {pending['version']} installer and close TubeDesk?\n\n"
+            "The installer will ask Windows for any permissions it needs. The current application will not "
+            "silently install updates, and your user data is kept outside the install directory."
+        )
+        ui_helpers.confirm_dialog(
+            self, "Install TubeDesk update?", message,
+            lambda data=dict(pending): self._verify_installer_before_launch(data),
+            yes_text="Close and launch installer", danger=True,
+        )
+
+    def _verify_installer_before_launch(self, pending: dict):
+        path = Path(pending["path"])
+        self._set_update_ui("Rechecking official release and installer integrity…", check_busy=True)
+
+        def work():
+            try:
+                asset = self._fresh_asset_for_pending(pending)
+                valid = verify_download(path, asset)
+                self.post(self._on_installer_verified, path, valid, _coalesce="update-installer-verify")
+            except Exception as exc:
+                logger.exception("Installer re-verification failed")
+                self.post(self._on_update_download_error, exc, _coalesce="update-installer-verify")
+
+        if self.submit_background(work) is None:
+            self._set_update_ui("Background workers are busy; try again shortly.")
+
+    def _on_installer_verified(self, path: Path, valid: bool):
+        if not valid:
+            self._set_update_ui("Installer file changed or failed SHA-256 verification; it was not run.")
+            self.toast.show("Installer integrity check failed; update was not run", kind="error", ms=4500)
+            return
+        try:
+            subprocess.Popen([str(path)], shell=False, close_fds=True)
+        except Exception as exc:
+            logger.exception("Could not launch the confirmed installer")
+            self._set_update_ui(f"Could not launch installer · {utils.clean_error(exc)}")
+            self.toast.show("Could not launch the installer", kind="error")
+            return
+        self._set_update_ui("Installer launched. TubeDesk is closing…")
+        self._begin_shutdown()
+
+    def confirm_stage_portable_update(self):
+        pending = self.updater.pending_update()
+        if not pending or pending.get("kind") != "portable":
+            self.toast.show("No verified portable update is ready", kind="warn")
+            return
+        message = (
+            f"Stage the verified TubeDesk {pending['version']} portable ZIP into a new folder under your user data?\n\n"
+            "TubeDesk will not overwrite the running installation. After staging, close TubeDesk, back up or rename "
+            "your current portable folder, then copy the staged files manually."
+        )
+        ui_helpers.confirm_dialog(
+            self, "Stage portable update?", message,
+            lambda data=dict(pending): self._stage_portable_update(data),
+            yes_text="Stage update", danger=False,
+        )
+
+    def _stage_portable_update(self, pending: dict):
+        path = Path(pending["path"])
+        self._set_update_ui("Rechecking official release and ZIP integrity…", check_busy=True)
+
+        def work():
+            try:
+                asset = self._fresh_asset_for_pending(pending)
+                if not verify_download(path, asset):
+                    raise UpdateError("Portable update failed its SHA-256 recheck; it was not staged.")
+                folder = stage_portable_update(path, version=pending["version"])
+                self.post(self._on_portable_staged, folder, _coalesce="update-portable-stage")
+            except Exception as exc:
+                logger.exception("Portable update staging failed")
+                self.post(self._on_update_download_error, exc, _coalesce="update-portable-stage")
+
+        if self.submit_background(work) is None:
+            self._set_update_ui("Background workers are busy; try again shortly.")
+
+    def _on_portable_staged(self, folder: Path):
+        self._staged_portable_path = folder
+        self._set_update_ui(
+            f"Portable update staged at {folder}. Close TubeDesk and manually replace your current folder.",
+            action_text="Open staged folder", action=self.open_staged_portable_update, action_enabled=True,
+        )
+        self.toast.show("Portable update staged; no installation files were replaced", kind="ok", ms=4500)
+
+    def open_staged_portable_update(self):
+        folder = self._staged_portable_path
+        if folder is None or not folder.is_dir():
+            self.toast.show("Stage the portable update first", kind="warn")
+            return
+        utils.open_in_explorer(str(folder))
+
+    def export_diagnostics(self, destination):
+        def work():
+            try:
+                path = export_diagnostic_report(destination, utils.APP_VERSION)
+                self.post(self.toast.show, f"Diagnostic report saved: {path.name}", kind="ok")
+            except Exception as exc:
+                logger.exception("Diagnostic export failed")
+                self.post(self.toast.show, f"Diagnostic export failed: {utils.clean_error(exc)}", kind="error")
+
+        if self.submit_background(work) is None:
+            self.toast.show("Background workers are busy; try again shortly", kind="warn")
 
     def _on_close(self):
         if self._closing or self._close_requested or self._close_prompt_open:
@@ -1014,9 +1572,28 @@ class TubeDeskApp(ctk.CTk):
             pass
 
         self._close_requested = True
+        if self._update_cancel_event is not None:
+            self._update_cancel_event.set()
+        for future in (self._update_check_future, self._update_download_future):
+            if future is not None:
+                future.cancel()
+        notification = self._update_notification
+        if notification is not None:
+            try:
+                notification.close()
+            except Exception:
+                logger.debug("Could not close the update notification during shutdown", exc_info=True)
+            self._update_notification = None
+        activation_host = self._native_toast_host
+        if activation_host is not None:
+            try:
+                activation_host.close()
+            except Exception:
+                logger.debug("Could not stop the toast activation listener during shutdown", exc_info=True)
+            self._native_toast_host = None
         try:
-            self.title("TubeDesk — Stopping downloads…")
-            self.status_lbl.configure(text="Stopping downloads safely…")
+            self.title("TubeDesk — Stopping background work…")
+            self.status_lbl.configure(text="Stopping background work and downloads safely…")
         except Exception:
             pass
         for view in list(getattr(self, "_views", {}).values()):
@@ -1033,7 +1610,7 @@ class TubeDeskApp(ctk.CTk):
             self.manager.shutdown()
         except Exception:
             pass
-        if self.manager.active_count() > 0:
+        if self.manager.active_count() > 0 or self._background_pool.pending_count > 0:
             self.after(100, self._finish_close_when_idle)
         else:
             self._finalize_close()
@@ -1041,7 +1618,7 @@ class TubeDeskApp(ctk.CTk):
     def _finish_close_when_idle(self):
         if self._closing:
             return
-        if self.manager.active_count() > 0:
+        if self.manager.active_count() > 0 or self._background_pool.pending_count > 0:
             try:
                 self.after(100, self._finish_close_when_idle)
             except Exception:
@@ -1056,16 +1633,106 @@ class TubeDeskApp(ctk.CTk):
         try:
             self.player.terminate()
         except Exception:
-            pass
+            logger.debug("Could not terminate the player during shutdown", exc_info=True)
+        try:
+            self.updater.close()
+        except Exception:
+            logger.debug("Could not close the updater HTTP session", exc_info=True)
         try:
             self.destroy()
         except Exception:
             pass
 
 
+def _windows_working_set_bytes() -> int | None:
+    """Read this process's working set without adding a runtime dependency."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class ProcessMemoryCountersEx(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t),
+            ]
+
+        counters = ProcessMemoryCountersEx()
+        counters.cb = ctypes.sizeof(counters)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        psapi.GetProcessMemoryInfo.argtypes = (
+            wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCountersEx), wintypes.DWORD,
+        )
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        if not psapi.GetProcessMemoryInfo(ctypes.windll.kernel32.GetCurrentProcess(),
+                                          ctypes.byref(counters), counters.cb):
+            return None
+        return int(counters.WorkingSetSize)
+    except Exception:
+        logger.debug("Could not read process working-set memory", exc_info=True)
+        return None
+
+
+def _smoke_widget_state(root) -> dict:
+    """Snapshot live Tk widget and CTkImage identities without changing them."""
+    widget_ids = set()
+    images = {}
+    stack = [root]
+    while stack:
+        widget = stack.pop()
+        widget_id = id(widget)
+        if widget_id in widget_ids:
+            continue
+        widget_ids.add(widget_id)
+        image = getattr(widget, "_image", None)
+        if isinstance(image, ctk.CTkImage):
+            images[id(image)] = image
+        try:
+            stack.extend(widget.winfo_children())
+        except Exception:  # noqa: BLE001, S110 - widgets may close while the smoke snapshot runs.
+            pass
+    return {
+        "widget_ids": widget_ids,
+        "image_ids": set(images),
+        "image_cache_entries": sum(
+            len(getattr(image, "_scaled_light_photo_images", {}))
+            + len(getattr(image, "_scaled_dark_photo_images", {}))
+            for image in images.values()
+        ),
+        "appearance_callbacks": len(
+            getattr(getattr(ctk, "AppearanceModeTracker", None), "callback_list", ()) or ()
+        ),
+        "appearance_callback_ids": frozenset(
+            id(callback) for callback in (
+                getattr(getattr(ctk, "AppearanceModeTracker", None), "callback_list", ()) or ()
+            )
+        ),
+    }
+
+
+def _smoke_pending_after_count(root) -> int | None:
+    """Count scheduled Tk timer callbacks without running or rescheduling them."""
+    try:
+        return len(root.tk.splitlist(root.tk.call("after", "info")))
+    except Exception:  # noqa: BLE001 - Tk can reject the query during shutdown.
+        return None
+
+
 def _run_ci_smoke_test() -> int:
     """Exercise the packaged Windows runtime with an isolated user-data directory."""
     report = {}
+    previous_auto_check = os.environ.get("TUBEDESK_DISABLE_AUTO_UPDATE_CHECK")
+    os.environ["TUBEDESK_DISABLE_AUTO_UPDATE_CHECK"] = "1"
     report_name = os.environ.get("TUBEDESK_SMOKE_REPORT")
     app = None
     result = 1
@@ -1078,10 +1745,707 @@ def _run_ci_smoke_test() -> int:
         if not data_dir:
             raise RuntimeError("TUBEDESK_DATA_DIR must point to an isolated smoke-test directory.")
 
+        startup_started = time.perf_counter()
         app = TubeDeskApp()
         app.update_idletasks()
         app.update()
         report["startup"] = True
+        report["startup_seconds"] = time.perf_counter() - startup_started
+        report["installation_type"] = app._update_install_type()
+        expected_install_type = os.environ.get("TUBEDESK_EXPECT_INSTALL_TYPE")
+        if expected_install_type and report["installation_type"] != expected_install_type:
+            raise RuntimeError(
+                f"Expected {expected_install_type} installation, detected {report['installation_type']}."
+            )
+
+        if not app._player_ok():
+            raise RuntimeError("The embedded PlayerBackend failed before the playback fixture.")
+        ffmpeg = utils.bundled_file("ffmpeg.exe")
+        if not ffmpeg:
+            raise RuntimeError("Bundled FFmpeg was not found for the local playback fixture.")
+        player_fixture = Path(data_dir) / "player-smoke.mp4"
+        subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+             "color=c=black:s=160x90:r=10:d=30", "-an", "-c:v", "mpeg4", "-pix_fmt",
+             "yuv420p", "-y", str(player_fixture)],
+            check=True, capture_output=True, text=True, timeout=30,
+        )
+        app.play_entry({"filepath": str(player_fixture), "title": "Local Player smoke fixture", "kind": "video"})
+        player_deadline = time.monotonic() + 15
+        while time.monotonic() < player_deadline and app.player.get_duration() < 1:
+            app.update()
+            time.sleep(0.03)
+        player_duration = app.player.get_duration()
+        if player_duration < 20 or app.player._loaded_path != str(player_fixture):
+            raise RuntimeError(f"Local Player fixture did not load (duration={player_duration:.3f}s).")
+        report["player_playback_started"] = True
+        report["player_fixture_duration_seconds"] = player_duration
+
+        # Theme-switch stress fixture: retain populated Search, live Player media,
+        # and open auxiliary windows while exercising every page repeatedly.
+        from types import SimpleNamespace
+
+        from . import ui as ui_helpers
+        search = app._views["search"]
+        fixture_results = [{
+            "id": "", "url": "", "title": f"Theme smoke result {index}",
+            "uploader": "Fixture", "duration": 30, "thumbnail": "",
+        } for index in range(48)]
+        search.entry.insert(0, "theme smoke fixture")
+        search_render_started = time.perf_counter()
+        search._on_results(search._search_generation, fixture_results,
+                           {"type": "search", "query": "theme smoke fixture"}, None, network_seconds=0)
+        app.update_idletasks()
+        report["search_render_seconds"] = time.perf_counter() - search_render_started
+        report["search_fixture_results"] = len(search._results)
+        if not 0 < len(search._rows) <= 12:
+            raise RuntimeError("Search results did not render any rows within the 12-row bound.")
+
+        # Verify a deliberately delayed service call runs off the Tk thread. The
+        # fixture is mocked; this measures UI responsiveness, not YouTube latency.
+        responsive_event = threading.Event()
+        responsive_at = []
+        original_fetch = service.fetch
+
+        def delayed_fetch(_parsed, _cfg):
+            time.sleep(0.2)
+            return fixture_results[:8]
+
+        try:
+            service.fetch = delayed_fetch
+            search.entry.delete(0, "end")
+            search.entry.insert(0, "background responsiveness fixture")
+            responsiveness_started = time.perf_counter()
+            app.after(10, lambda: (responsive_at.append(time.perf_counter() - responsiveness_started),
+                                   responsive_event.set()))
+            search.do_search()
+            responsiveness_deadline = time.monotonic() + 3
+            while (time.monotonic() < responsiveness_deadline
+                   and (not responsive_event.is_set() or search._loading)):
+                app.update()
+                time.sleep(0.005)
+            if not responsive_event.is_set() or search._loading:
+                raise RuntimeError("The delayed Search fixture blocked or failed to return to the UI thread.")
+            report["search_responsiveness_seconds"] = responsive_at[0]
+            report["search_background_responsive"] = True
+        finally:
+            service.fetch = original_fetch
+        search._on_results(search._search_generation, fixture_results,
+                           {"type": "search", "query": "theme smoke fixture"}, None, network_seconds=0)
+        app.update_idletasks()
+
+        library = app._views["library"]
+        library_entries = [{
+            "video_id": "", "url": "", "title": f"Library smoke item {index}",
+            "uploader": "Fixture", "kind": "video", "filepath": "",
+        } for index in range(1000)]
+        fixture_insert_started = time.perf_counter()
+        app.store.add_entries(library_entries[:500])
+        report["library_500_fixture_insert_seconds"] = time.perf_counter() - fixture_insert_started
+        library_start = time.perf_counter()
+        library.refresh()
+        app.update_idletasks()
+        library_500_render_seconds = time.perf_counter() - library_start
+        if len(library._shown_entries) != 500 or not 0 < len(library._cards) <= 20:
+            raise RuntimeError("The library did not render 500 items within its virtual render bound.")
+        report["library_500_initial_cards"] = len(library._cards)
+        report["library_500_render_seconds"] = library_500_render_seconds
+
+        fixture_insert_started = time.perf_counter()
+        app.store.add_entries(library_entries[500:])
+        report["library_1000_fixture_insert_seconds"] = time.perf_counter() - fixture_insert_started
+        library_start = time.perf_counter()
+        library.refresh()
+        app.update_idletasks()
+        library_1000_render_seconds = time.perf_counter() - library_start
+        if len(library._shown_entries) != 1000 or not 0 < len(library._cards) <= 20:
+            raise RuntimeError("The library did not render 1,000 items within its virtual render bound.")
+        report["library_fixture_count"] = len(library._shown_entries)
+        report["library_initial_cards"] = len(library._cards)
+        report["library_1000_initial_cards"] = len(library._cards)
+        report["library_1000_render_seconds"] = library_1000_render_seconds
+        report["library_render_seconds"] = library_1000_render_seconds
+        report["library_virtualized"] = (
+            len(library._shown_entries) == 1000 and 0 < len(library._cards) <= 20
+        )
+        player_bar = app.playerbar
+        video_canvas = app.video_canvas
+        downloads = app._views["downloads"]
+        manager_queue = app.manager.queue
+        download_fixture = DownloadTask({
+            "id": "ci-smoke-download-row", "url": "https://www.youtube.com/watch?v=abcdefghijk",
+            "title": "Offline Downloads UI fixture", "state": STATE_QUEUED,
+        })
+        app.manager.queue = lambda: [download_fixture]
+        downloads.rebuild()
+        if len(downloads._rows) != 1 or "1 total" not in downloads.summary.cget("text"):
+            raise RuntimeError("The Downloads view did not render its queued task fixture.")
+        report["downloads_queued_row_rendered"] = True
+        search_identity = id(search)
+        library_identity = id(library)
+        downloads_identity = id(downloads)
+        settings_identity = id(app._views["settings"])
+        search_result_ids = tuple(id(item) for item in search._results)
+        search_row_ids = tuple(id(row) for row in search._rows)
+        library_card_ids = tuple(id(card) for card in library._cards)
+        library_entry_ids = tuple(id(entry) for entry in library._shown_entries)
+        library_data_key = library._data_key
+        download_row_ids = {key: id(row) for key, row in downloads._rows.items()}
+        player_backend = app.player
+        player_mpv_instance = getattr(app.player, "_player", None)
+        # Keep the deterministic smoke fixtures image-stable: every card/row
+        # already owns its placeholder CTkImage, and no fixture has a video id.
+        # This prevents unrelated delayed thumbnail callbacks from racing the
+        # theme measurement while still measuring all existing image callbacks.
+        for row in search._rows:
+            row._thumb_requested = True
+        for card in library._cards:
+            card._thumb_requested = True
+        player_bar = app.playerbar
+        video_canvas = app.video_canvas
+        if C.MODE != "dark":
+            raise RuntimeError(f"Theme smoke expected an initial Dark mode, got {C.MODE!r}.")
+
+        from . import library_view as library_module
+        from . import search_view as search_module
+
+        theme_timings = []
+        theme_switch_details = []
+        image_profile = {"calls": 0, "seconds": 0.0, "cache_hits": 0, "cache_misses": 0}
+        network_profile = {"fetch": 0, "video_info": 0}
+        thumbnail_profile = {"search": 0, "library": 0}
+        library_refresh_profile = {"calls": 0, "seconds": 0.0}
+        downloads_rebuild_profile = {"calls": 0, "seconds": 0.0}
+        appearance_callback_profile = {
+            "calls": 0, "seconds": 0.0, "failures": 0,
+            "image_calls": 0, "image_seconds": 0.0, "by_widget_class": {},
+        }
+        appearance_callback_current = {
+            "calls": 0, "seconds": 0.0, "failures": 0,
+            "image_calls": 0, "image_seconds": 0.0, "by_widget_class": {},
+        }
+        appearance_tracker = ctk.AppearanceModeTracker
+        original_appearance_callbacks = tuple(appearance_tracker.callback_list)
+        original_create_scaled = ctk.CTkImage.create_scaled_photo_image
+        original_fetch = service.fetch
+        original_fetch_video_info = service.fetch_video_info
+        original_search_ensure = search_module.ensure_thumb
+        original_library_ensure = library_module.ensure_thumb
+        original_library_refresh = library.refresh
+        original_downloads_rebuild = downloads.rebuild
+
+        def empty_appearance_profile():
+            return {
+                "calls": 0, "seconds": 0.0, "failures": 0,
+                "image_calls": 0, "image_seconds": 0.0, "by_widget_class": {},
+            }
+
+        def make_measured_appearance_callback(callback):
+            owner = getattr(callback, "__self__", None)
+            widget_class = type(owner).__name__ if owner is not None else "<unbound>"
+            image_callback = isinstance(getattr(owner, "_image", None), ctk.CTkImage)
+
+            def measured_appearance_callback(mode):
+                started = time.perf_counter()
+                failed = False
+                try:
+                    return callback(mode)
+                except Exception:  # noqa: BLE001 - match CustomTkinter callback error isolation.
+                    failed = True
+                    return None
+                finally:
+                    elapsed = time.perf_counter() - started
+                    for target in (appearance_callback_profile, appearance_callback_current):
+                        target["calls"] += 1
+                        target["seconds"] += elapsed
+                        target["failures"] += int(failed)
+                        if image_callback:
+                            target["image_calls"] += 1
+                            target["image_seconds"] += elapsed
+                        class_stats = target["by_widget_class"].setdefault(
+                            widget_class, {"calls": 0, "seconds": 0.0, "image_calls": 0,
+                             "image_seconds": 0.0, "failures": 0},
+                        )
+                        class_stats["calls"] += 1
+                        class_stats["seconds"] += elapsed
+                        class_stats["failures"] += int(failed)
+                        if image_callback:
+                            class_stats["image_calls"] += 1
+                            class_stats["image_seconds"] += elapsed
+
+            measured_appearance_callback._theme_image_callback = image_callback
+            measured_appearance_callback._theme_widget_class = widget_class
+            measured_appearance_callback._theme_original_callback = callback
+            return measured_appearance_callback
+
+        def measured_create_scaled(image, widget_scaling, appearance_mode):
+            scaled_size = image._get_scaled_size(widget_scaling)
+            if appearance_mode == "light":
+                cache = image._scaled_light_photo_images if image._light_image is not None else image._scaled_dark_photo_images
+            else:
+                cache = image._scaled_dark_photo_images if image._dark_image is not None else image._scaled_light_photo_images
+            cache_hit = scaled_size in cache
+            image_started = time.perf_counter()
+            try:
+                return original_create_scaled(image, widget_scaling, appearance_mode)
+            finally:
+                image_profile["calls"] += 1
+                image_profile["seconds"] += time.perf_counter() - image_started
+                image_profile["cache_hits"] += int(cache_hit)
+                image_profile["cache_misses"] += int(not cache_hit)
+
+        def counted_fetch(*args, **kwargs):
+            network_profile["fetch"] += 1
+            return original_fetch(*args, **kwargs)
+
+        def counted_fetch_video_info(*args, **kwargs):
+            network_profile["video_info"] += 1
+            return original_fetch_video_info(*args, **kwargs)
+
+        def counted_search_ensure(*args, **kwargs):
+            thumbnail_profile["search"] += 1
+            return original_search_ensure(*args, **kwargs)
+
+        def counted_library_ensure(*args, **kwargs):
+            thumbnail_profile["library"] += 1
+            return original_library_ensure(*args, **kwargs)
+
+        def counted_library_refresh(*args, **kwargs):
+            refresh_started = time.perf_counter()
+            try:
+                return original_library_refresh(*args, **kwargs)
+            finally:
+                library_refresh_profile["calls"] += 1
+                library_refresh_profile["seconds"] += time.perf_counter() - refresh_started
+
+        def counted_downloads_rebuild(*args, **kwargs):
+            rebuild_started = time.perf_counter()
+            try:
+                return original_downloads_rebuild(*args, **kwargs)
+            finally:
+                downloads_rebuild_profile["calls"] += 1
+                downloads_rebuild_profile["seconds"] += time.perf_counter() - rebuild_started
+
+        theme_pages = ("search", "library", "downloads", "settings", "embedded_player")
+        theme_cases = [("search", "light"), ("search", "dark")]
+        theme_cases.extend(("search", "light" if index % 2 == 0 else "dark") for index in range(18))
+        for page in theme_pages[1:]:
+            theme_cases.extend((page, "light" if index % 2 == 0 else "dark") for index in range(20))
+        page_switch_counts = {page: 0 for page in theme_pages}
+        page_timings = {page: [] for page in theme_pages}
+        appearance_tracker.callback_list[:] = [
+            make_measured_appearance_callback(callback)
+            for callback in original_appearance_callbacks
+        ]
+        ctk.CTkImage.create_scaled_photo_image = measured_create_scaled
+        library.refresh = counted_library_refresh
+        downloads.rebuild = counted_downloads_rebuild
+        service.fetch = counted_fetch
+        service.fetch_video_info = counted_fetch_video_info
+        search_module.ensure_thumb = counted_search_ensure
+        library_module.ensure_thumb = counted_library_ensure
+        try:
+            tk_thread_id = threading.get_ident()
+            for index, (page, mode) in enumerate(theme_cases):
+                visible_page = "search" if page == "embedded_player" else page
+                if getattr(app, "_current_view", None) != visible_page:
+                    app.show_view(visible_page)
+                    app.update_idletasks()
+                    app.update()
+                if app._theme_deferred_draws.get(visible_page):
+                    raise RuntimeError(f"Deferred theme redraws were not flushed before showing {visible_page}.")
+
+                accent = "Blue" if mode == "light" else "Red"
+                from_mode = C.MODE
+                app.cfg["theme"] = mode
+                app.cfg["accent"] = accent
+                before = _smoke_widget_state(app)
+                image_calls_before = image_profile["calls"]
+                image_seconds_before = image_profile["seconds"]
+                image_hits_before = image_profile["cache_hits"]
+                image_misses_before = image_profile["cache_misses"]
+                fetches_before = dict(network_profile)
+                thumbnails_before = dict(thumbnail_profile)
+                library_refresh_calls_before = library_refresh_profile["calls"]
+                library_refresh_seconds_before = library_refresh_profile["seconds"]
+                downloads_rebuild_calls_before = downloads_rebuild_profile["calls"]
+                downloads_rebuild_seconds_before = downloads_rebuild_profile["seconds"]
+                appearance_callback_current = empty_appearance_profile()
+                pending_after_before = _smoke_pending_after_count(app)
+
+                switch_started = time.perf_counter()
+                app.apply_theme()
+                apply_seconds = time.perf_counter() - switch_started
+                idle_started = time.perf_counter()
+                app.update_idletasks()
+                idle_seconds = time.perf_counter() - idle_started
+                event_started = time.perf_counter()
+                app.update()
+                event_seconds = time.perf_counter() - event_started
+                final_idle_started = time.perf_counter()
+                app.update_idletasks()
+                final_idle_seconds = time.perf_counter() - final_idle_started
+                visible_switch_seconds = time.perf_counter() - switch_started
+                pending_after_after = _smoke_pending_after_count(app)
+                after = _smoke_widget_state(app)
+                app_profile = dict(getattr(app, "_last_theme_profile", {}))
+                page_switch_counts[page] += 1
+                page_timings[page].append(visible_switch_seconds)
+                observed_theme_colors = {
+                    "root": app.cget("fg_color"),
+                    "sidebar": app.sidebar.cget("fg_color"),
+                    "content": app.content.cget("fg_color"),
+                    "playerbar": app.playerbar.cget("fg_color"),
+                }
+                expected_theme_colors = {
+                    "root": C.BG, "sidebar": C.SIDEBAR,
+                    "content": C.BG, "playerbar": C.SIDEBAR,
+                }
+                detail = {
+                    "index": index + 1,
+                    "page": page,
+                    "visible_page": visible_page,
+                    "from_mode": from_mode,
+                    "to_mode": mode,
+                    "apply_theme_seconds": apply_seconds,
+                    "idle_layout_render_seconds": idle_seconds,
+                    "pending_event_pump_seconds": event_seconds,
+                    "final_layout_flush_seconds": final_idle_seconds,
+                    "visible_switch_seconds": visible_switch_seconds,
+                    "pending_after_callbacks_before": pending_after_before,
+                    "pending_after_callbacks_after": pending_after_after,
+                    "tk_main_thread": threading.get_ident() == tk_thread_id,
+                    "ctk_appearance_mode": ctk.get_appearance_mode(),
+                    "visible_theme_colors": observed_theme_colors,
+                    "expected_theme_colors": expected_theme_colors,
+                    "widget_count_before": len(before["widget_ids"]),
+                    "widget_count_after": len(after["widget_ids"]),
+                    "widgets_created": len(after["widget_ids"] - before["widget_ids"]),
+                    "widgets_destroyed": len(before["widget_ids"] - after["widget_ids"]),
+                    "ctk_images_before": len(before["image_ids"]),
+                    "ctk_images_after": len(after["image_ids"]),
+                    "ctk_image_cache_entries_before": before["image_cache_entries"],
+                    "ctk_image_cache_entries_after": after["image_cache_entries"],
+                    "appearance_callbacks_before": before["appearance_callbacks"],
+                    "appearance_callbacks_after": after["appearance_callbacks"],
+                    "appearance_callback_ids_stable": (
+                        before["appearance_callback_ids"] == after["appearance_callback_ids"]
+                    ),
+                    "appearance_callback_calls": appearance_callback_current["calls"],
+                    "appearance_callback_seconds": appearance_callback_current["seconds"],
+                    "appearance_callback_failures": appearance_callback_current["failures"],
+                    "appearance_image_callback_calls": appearance_callback_current["image_calls"],
+                    "appearance_image_callback_seconds": appearance_callback_current["image_seconds"],
+                    "appearance_callback_by_widget_class": appearance_callback_current["by_widget_class"],
+                    "ctk_image_create_calls": image_profile["calls"] - image_calls_before,
+                    "ctk_image_create_seconds": image_profile["seconds"] - image_seconds_before,
+                    "ctk_image_cache_hits": image_profile["cache_hits"] - image_hits_before,
+                    "ctk_image_cache_misses": image_profile["cache_misses"] - image_misses_before,
+                    "search_rows": len(search._rows),
+                    "library_entries": len(library._shown_entries),
+                    "library_cards": len(library._cards),
+                    "library_refresh_calls": library_refresh_profile["calls"] - library_refresh_calls_before,
+                    "library_refresh_seconds": library_refresh_profile["seconds"] - library_refresh_seconds_before,
+                    "downloads_rows": len(downloads._rows),
+                    "downloads_rebuild_calls": downloads_rebuild_profile["calls"] - downloads_rebuild_calls_before,
+                    "downloads_rebuild_seconds": downloads_rebuild_profile["seconds"] - downloads_rebuild_seconds_before,
+                    "player_media_active": app.player._loaded_path == str(player_fixture),
+                    "player_canvas_mapped": bool(video_canvas.winfo_ismapped()),
+                    "service_fetch_calls": network_profile["fetch"] - fetches_before["fetch"],
+                    "metadata_fetch_calls": network_profile["video_info"] - fetches_before["video_info"],
+                    "search_thumbnail_fetch_calls": thumbnail_profile["search"] - thumbnails_before["search"],
+                    "library_thumbnail_fetch_calls": thumbnail_profile["library"] - thumbnails_before["library"],
+                    "theme_profile": app_profile,
+                }
+                theme_timings.append(visible_switch_seconds)
+                theme_switch_details.append(detail)
+                search_switch_timings = [
+                    item["visible_switch_seconds"] for item in theme_switch_details
+                    if item["page"] == "search"
+                ]
+                report["theme_switch_seconds"] = list(theme_timings)
+                report["theme_search_switch_seconds"] = search_switch_timings
+                report["theme_switch_details"] = list(theme_switch_details)
+                report["theme_first_dark_to_light_seconds"] = theme_switch_details[0]["visible_switch_seconds"]
+                if len(theme_switch_details) > 1:
+                    report["theme_first_light_to_dark_seconds"] = theme_switch_details[1]["visible_switch_seconds"]
+                report["theme_consecutive_search_switches"] = len(search_switch_timings)
+                report["theme_page_switch_counts"] = dict(page_switch_counts)
+                report["theme_page_max_seconds"] = {
+                    key: max(values, default=0.0) for key, values in page_timings.items()
+                }
+                report["theme_total_switches"] = len(theme_timings)
+                report["theme_max_seconds"] = max(theme_timings)
+
+                if C.MODE != mode:
+                    raise RuntimeError(f"Theme switch on {page} did not apply {mode} mode.")
+                if ctk.get_appearance_mode() != mode.capitalize():
+                    raise RuntimeError(f"CustomTkinter did not apply the visible {mode} appearance mode on {page}.")
+                if observed_theme_colors != expected_theme_colors:
+                    raise RuntimeError(f"The shell did not visibly adopt the {mode} palette on {page}: {observed_theme_colors}.")
+                if not detail["tk_main_thread"]:
+                    raise RuntimeError("Theme switching did not run on the Tk main thread.")
+                if before["widget_ids"] != after["widget_ids"]:
+                    raise RuntimeError(
+                        f"Theme switch on {page} created {detail['widgets_created']} and destroyed "
+                        f"{detail['widgets_destroyed']} widgets."
+                    )
+                if before["image_ids"] != after["image_ids"]:
+                    raise RuntimeError(f"Theme switch on {page} replaced CTkImage instances.")
+                if after["image_cache_entries"] < before["image_cache_entries"]:
+                    raise RuntimeError(f"Theme switch on {page} discarded cached CTkImage variants.")
+                if before["appearance_callbacks"] != after["appearance_callbacks"]:
+                    raise RuntimeError(f"Theme switch on {page} changed the appearance callback count.")
+                if not detail["appearance_callback_ids_stable"]:
+                    raise RuntimeError(f"Theme switch on {page} replaced or duplicated appearance callbacks.")
+                if appearance_callback_current["failures"]:
+                    raise RuntimeError(
+                        f"CustomTkinter appearance callbacks failed on {page}: "
+                        f"{appearance_callback_current['failures']} callbacks."
+                    )
+                if any((detail["service_fetch_calls"], detail["metadata_fetch_calls"],
+                        detail["search_thumbnail_fetch_calls"], detail["library_thumbnail_fetch_calls"])):
+                    raise RuntimeError(f"Theme switch on {page} initiated a network or thumbnail fetch: {detail}.")
+                if app._views["search"] is not search or id(search) != search_identity:
+                    raise RuntimeError("Theme switching replaced the Search view.")
+                if app._views["library"] is not library or id(library) != library_identity:
+                    raise RuntimeError("Theme switching replaced the Library view.")
+                if app._views["downloads"] is not downloads or id(downloads) != downloads_identity:
+                    raise RuntimeError("Theme switching replaced the Downloads view.")
+                if id(app._views["settings"]) != settings_identity:
+                    raise RuntimeError("Theme switching replaced the Settings view.")
+                if (app.playerbar is not player_bar or app.video_canvas is not video_canvas
+                        or app.player is not player_backend
+                        or getattr(app.player, "_player", None) is not player_mpv_instance):
+                    raise RuntimeError("Theme switching replaced or reinitialized the embedded Player.")
+                if not detail["player_media_active"]:
+                    raise RuntimeError("Theme switching changed the active Player media.")
+                if page == "embedded_player" and not detail["player_canvas_mapped"]:
+                    raise RuntimeError("The embedded Player canvas was not visible during its theme scenario.")
+                if (len(search._results) != 48 or len(search._rows) > 12
+                        or tuple(id(item) for item in search._results) != search_result_ids
+                        or tuple(id(row) for row in search._rows) != search_row_ids):
+                    raise RuntimeError("Theme switching changed populated Search state or row identities.")
+                if (len(library._shown_entries) != 1000
+                        or tuple(id(entry) for entry in library._shown_entries) != library_entry_ids
+                        or library._data_key != library_data_key
+                        or tuple(id(card) for card in library._cards) != library_card_ids):
+                    raise RuntimeError("Theme switching changed the virtualized Library data/cards/state.")
+                if detail["library_refresh_calls"]:
+                    raise RuntimeError("Theme switching unnecessarily refreshed/reloaded the Library.")
+                if {key: id(row) for key, row in downloads._rows.items()} != download_row_ids:
+                    raise RuntimeError("Theme switching destroyed/recreated Downloads rows.")
+                if len(downloads._rows) != 1 or downloads._rows[download_fixture.id].task is not download_fixture:
+                    raise RuntimeError("Theme switching lost the queued Downloads row.")
+
+                if app_profile.get("total_seconds", apply_seconds) > apply_seconds + 0.02:
+                    raise RuntimeError("Theme profile time exceeded its enclosing apply_theme measurement.")
+
+            ctk.CTkImage.create_scaled_photo_image = original_create_scaled
+            service.fetch = original_fetch
+            service.fetch_video_info = original_fetch_video_info
+            search_module.ensure_thumb = original_search_ensure
+            library_module.ensure_thumb = original_library_ensure
+            library.refresh = original_library_refresh
+            downloads.rebuild = original_downloads_rebuild
+        finally:
+            ctk.CTkImage.create_scaled_photo_image = original_create_scaled
+            service.fetch = original_fetch
+            service.fetch_video_info = original_fetch_video_info
+            search_module.ensure_thumb = original_search_ensure
+            library_module.ensure_thumb = original_library_ensure
+            library.refresh = original_library_refresh
+            downloads.rebuild = original_downloads_rebuild
+            appearance_tracker.callback_list[:] = original_appearance_callbacks
+
+        deferred_flush_results = [
+            app._flush_deferred_theme_draws(page) for page in app._views
+        ]
+        deferred_flush_failures = sum(item["failures"] for item in deferred_flush_results)
+        if deferred_flush_failures:
+            raise RuntimeError(
+                f"Could not flush {deferred_flush_failures} hidden-view theme redraws after the benchmark."
+            )
+        report["theme_deferred_redraws_flushed"] = not bool(app._theme_deferred_draws)
+        report["theme_deferred_redraw_failures"] = deferred_flush_failures
+
+        theme_max_seconds = max(theme_timings, default=0)
+        report["theme_repeated_switches"] = all(
+            page_switch_counts[page] == 20 for page in theme_pages
+        ) and len(theme_timings) == 100
+        report["theme_target_under_500ms"] = bool(theme_timings) and theme_max_seconds < 0.5
+        report["theme_20_switches_per_scenario"] = dict(page_switch_counts)
+        report["theme_page_average_seconds"] = {
+            key: (sum(values) / len(values) if values else 0.0)
+            for key, values in page_timings.items()
+        }
+        report["theme_page_min_seconds"] = {
+            key: min(values, default=0.0) for key, values in page_timings.items()
+        }
+        report["theme_page_max_seconds"] = {
+            key: max(values, default=0.0) for key, values in page_timings.items()
+        }
+        report["theme_no_widget_reconstruction"] = all(
+            item["widgets_created"] == 0 and item["widgets_destroyed"] == 0
+            for item in theme_switch_details
+        )
+        report["theme_no_repeated_images"] = all(
+            item["ctk_images_before"] == item["ctk_images_after"] for item in theme_switch_details
+        )
+        report["theme_no_network_or_thumbnail_fetches"] = all(
+            not any((item["service_fetch_calls"], item["metadata_fetch_calls"],
+                     item["search_thumbnail_fetch_calls"], item["library_thumbnail_fetch_calls"]))
+            for item in theme_switch_details
+        )
+        report["theme_appearance_callbacks_stable"] = all(
+            item["appearance_callbacks_before"] == item["appearance_callbacks_after"]
+            and item["appearance_callback_ids_stable"]
+            and item["appearance_callback_failures"] == 0
+            for item in theme_switch_details
+        )
+        report["theme_image_cache_retained"] = all(
+            item["ctk_image_cache_entries_after"] >= item["ctk_image_cache_entries_before"]
+            for item in theme_switch_details
+        )
+        report["theme_visible_change_verified"] = all(
+            item["ctk_appearance_mode"] == item["to_mode"].capitalize()
+            and item["visible_theme_colors"] == item["expected_theme_colors"]
+            for item in theme_switch_details
+        )
+        report["theme_main_thread_only"] = all(
+            item["tk_main_thread"] for item in theme_switch_details
+        )
+        report["theme_player_active_on_all_scenarios"] = all(
+            item["player_media_active"] and item["player_canvas_mapped"]
+            for item in theme_switch_details
+        )
+        if not report["theme_repeated_switches"]:
+            raise RuntimeError(f"Expected 20 completed switches per theme scenario; got {page_switch_counts}.")
+        if not report["theme_no_widget_reconstruction"] or not report["theme_no_repeated_images"]:
+            raise RuntimeError("Theme switching recreated a widget or CTkImage instance.")
+        if not report["theme_no_network_or_thumbnail_fetches"]:
+            raise RuntimeError("Theme switching initiated a request or thumbnail fetch.")
+        if not report["theme_appearance_callbacks_stable"]:
+            raise RuntimeError("Theme switching changed or failed a CustomTkinter appearance callback.")
+        if not report["theme_image_cache_retained"]:
+            raise RuntimeError("Theme switching discarded a cached CTkImage variant.")
+        if not report["theme_visible_change_verified"] or not report["theme_main_thread_only"]:
+            raise RuntimeError("The visible theme change did not complete on the Tk main thread.")
+        if not report["theme_player_active_on_all_scenarios"]:
+            raise RuntimeError("The embedded Player canvas/media was not visible throughout the benchmark.")
+        if theme_max_seconds >= 0.5:
+            slowest = max(theme_switch_details, key=lambda item: item["visible_switch_seconds"])
+            raise RuntimeError(
+                f"In-place theme switch on {slowest['page']} missed the 500ms target: "
+                f"{theme_max_seconds:.3f}s (apply={slowest['apply_theme_seconds']:.3f}s, "
+                f"idle={slowest['idle_layout_render_seconds']:.3f}s, "
+                f"events={slowest['pending_event_pump_seconds']:.3f}s)."
+            )
+        if app.player._loaded_path != str(player_fixture):
+            raise RuntimeError("Theme switching changed the active Player media.")
+        report["player_media_preserved_across_theme_switch"] = True
+        report["search_rows_after_theme"] = len(search._rows)
+        report["theme_image_profile_total"] = image_profile
+        report["theme_appearance_callback_profile_total"] = appearance_callback_profile
+        report["theme_network_profile_total"] = network_profile
+        report["theme_thumbnail_profile_total"] = thumbnail_profile
+        app.show_view("search")
+
+        dialog = ui_helpers.confirm_dialog(app, "Theme smoke dialog", "Fixture only.", lambda: None)
+        notification = ui_helpers.UpdateNotification(
+            app, utils.APP_VERSION,
+            SimpleNamespace(version="1.2.1", body="- Theme smoke fixture"),
+            lambda: None, lambda: None, prefer_native=False,
+        )
+        app.cfg["theme"] = "light"
+        app.apply_theme()
+        app.update_idletasks()
+        if not dialog.winfo_exists() or notification.window is None or not notification.window.winfo_exists():
+            raise RuntimeError("Theme switching closed an auxiliary dialog or notification.")
+        report["dialogs_preserved_on_theme_switch"] = True
+        report["in_app_update_fallback_rendered"] = True
+        dialog.destroy()
+        notification.close()
+
+        if os.environ.get("TUBEDESK_SMOKE_NATIVE_TOAST") == "1":
+            report["toast_activation_after_close_configured"] = app._native_toast_host is not None
+            activated = []
+            native_notification = ui_helpers.UpdateNotification(
+                app, utils.APP_VERSION,
+                SimpleNamespace(version="1.2.1", body="- Installed notification smoke fixture"),
+                lambda: activated.append("download"), lambda: None, prefer_native=True,
+            )
+            handle = native_notification.native_handle
+            if handle is None:
+                if native_notification.window is None or not native_notification.window.winfo_exists():
+                    raise RuntimeError("Native notification failure did not open the in-app fallback.")
+                report["native_toast_status"] = "in-app-fallback"
+                report["native_toast_fallback_window"] = True
+                native_notification.close()
+            else:
+                duplicate_notification = ui_helpers.UpdateNotification(
+                    app, utils.APP_VERSION,
+                    SimpleNamespace(version="1.2.1", body="- Duplicate smoke fixture"),
+                    lambda: None, lambda: None, prefer_native=True,
+                )
+                duplicate_handle = duplicate_notification.native_handle
+                report["native_toast_status"] = "published"
+                report["native_toast_tag"] = handle.tag
+                report["native_toast_group"] = handle.group
+                report["native_toast_duplicate_key_stable"] = bool(
+                    duplicate_handle is not None and duplicate_handle.tag == handle.tag
+                    and duplicate_handle.group == handle.group
+                )
+                if not report["native_toast_duplicate_key_stable"]:
+                    raise RuntimeError("Repeated native update notifications did not use a stable duplicate key.")
+                # Exercise the Python-to-Tk activation callback route. This is a
+                # simulated event, not a physical click on the Windows banner.
+                handle.toast.on_activated(None)
+                activation_deadline = time.monotonic() + 2
+                while time.monotonic() < activation_deadline and not activated:
+                    app.update()
+                    time.sleep(0.01)
+                report["native_activation_callback_simulated"] = activated == ["download"]
+                if not report["native_activation_callback_simulated"]:
+                    raise RuntimeError("The native toast activation callback did not reach the app UI thread.")
+                native_notification.close()
+                duplicate_notification.close()
+
+            host_callback = getattr(getattr(app._native_toast_host, "toaster", None), "on_activated", None)
+            check_calls = []
+            previous_update_check = app.check_for_updates
+            app.check_for_updates = lambda **kwargs: check_calls.append(kwargs)
+            try:
+                if callable(host_callback):
+                    host_callback(SimpleNamespace(
+                        tag=update_toast_tag("1.2.1"), group="tubedesk-updates",
+                    ))
+                    host_activation_deadline = time.monotonic() + 2
+                    while time.monotonic() < host_activation_deadline and not check_calls:
+                        app.update()
+                        time.sleep(0.01)
+            finally:
+                app.check_for_updates = previous_update_check
+            report["native_toast_host_activation_simulated"] = bool(
+                callable(host_callback) and check_calls and app._current_view == "settings"
+                and check_calls[0] == {"force": True, "automatic": True}
+                and app._native_toast_activation_pending
+            )
+            if not report["native_toast_host_activation_simulated"]:
+                raise RuntimeError("The installed toast activator did not foreground Settings and check releases.")
+            routed_dialogs = []
+            previous_confirm_download = app.confirm_update_download
+            app.confirm_update_download = lambda release=None: routed_dialogs.append(release.version)
+            try:
+                activated_release = SimpleNamespace(
+                    version="1.2.1", version_tuple=(1, 2, 1), body="- Toast activation fixture",
+                )
+                app._on_update_check(activated_release, automatic=True, error=None)
+            finally:
+                app.confirm_update_download = previous_confirm_download
+            report["native_toast_activation_update_dialog_routed"] = routed_dialogs == ["1.2.1"]
+            if not report["native_toast_activation_update_dialog_routed"]:
+                raise RuntimeError("A toast activation did not route to the verified update-download dialog.")
 
         from . import player as player_module
 
@@ -1119,6 +2483,74 @@ def _run_ci_smoke_test() -> int:
             report["invalid_input_rejected"] = True
         else:
             raise RuntimeError("TubeDesk did not reject a non-YouTube file URL.")
+
+        scroll_duration = float(os.environ.get("TUBEDESK_SMOKE_SCROLL_SECONDS", "15"))
+        scroll_duration = max(4.0, min(scroll_duration, 60.0))
+
+        def measure_library_scroll(item_count: int, entries: list[dict], seconds: float):
+            app.store.clear_history()
+            app.store.add_entries(entries[:item_count])
+            library.refresh()
+            app.show_view("library")
+            app.update()
+            if len(library._shown_entries) != item_count or not 0 < len(library._cards) <= 20:
+                raise RuntimeError(f"Library did not render a bounded window before scrolling {item_count} entries.")
+            gc.collect()
+            working_set_before = _windows_working_set_bytes()
+            if working_set_before is None:
+                raise RuntimeError(f"Could not measure working set before scrolling {item_count} entries.")
+            scroll_started = time.perf_counter()
+            scroll_deadline = scroll_started + seconds
+            canvas = library.scroll._parent_canvas
+            step = 0
+            max_cards = len(library._cards)
+            while time.perf_counter() < scroll_deadline:
+                canvas.yview_moveto((step % 101) / 100)
+                app.update()
+                max_cards = max(max_cards, len(library._cards))
+                if len(library._cards) > 20:
+                    raise RuntimeError(f"Library rendering exceeded 20 cards with {item_count} entries.")
+                step += 1
+                time.sleep(0.02)
+            canvas.yview_moveto(1.0)
+            app.update()
+            gc.collect()
+            working_set_after = _windows_working_set_bytes()
+            if working_set_after is None:
+                raise RuntimeError(f"Could not measure working set after scrolling {item_count} entries.")
+            return {
+                "seconds": time.perf_counter() - scroll_started,
+                "steps": step,
+                "max_cards": max_cards,
+                "working_set_before": working_set_before,
+                "working_set_after": working_set_after,
+                "working_set_delta": working_set_after - working_set_before,
+            }
+
+        scroll_500 = measure_library_scroll(500, library_entries, scroll_duration / 2)
+        report["library_500_scroll_seconds"] = scroll_500["seconds"]
+        report["library_500_scroll_steps"] = scroll_500["steps"]
+        report["library_500_scroll_max_cards"] = scroll_500["max_cards"]
+        report["working_set_before_500_bytes"] = scroll_500["working_set_before"]
+        report["working_set_after_500_bytes"] = scroll_500["working_set_after"]
+        report["working_set_delta_500_bytes"] = scroll_500["working_set_delta"]
+
+        scroll_1000 = measure_library_scroll(1000, library_entries, scroll_duration / 2)
+        report["library_1000_scroll_seconds"] = scroll_1000["seconds"]
+        report["library_1000_scroll_steps"] = scroll_1000["steps"]
+        report["library_1000_scroll_max_cards"] = scroll_1000["max_cards"]
+        report["working_set_before_1000_bytes"] = scroll_1000["working_set_before"]
+        report["working_set_after_1000_bytes"] = scroll_1000["working_set_after"]
+        report["working_set_delta_1000_bytes"] = scroll_1000["working_set_delta"]
+        report["library_scroll_seconds"] = scroll_500["seconds"] + scroll_1000["seconds"]
+        report["library_scroll_steps"] = scroll_500["steps"] + scroll_1000["steps"]
+        report["library_scroll_max_cards"] = max(scroll_500["max_cards"], scroll_1000["max_cards"])
+        report["working_set_before_bytes"] = scroll_1000["working_set_before"]
+        report["working_set_after_bytes"] = scroll_1000["working_set_after"]
+        report["working_set_delta_bytes"] = scroll_1000["working_set_delta"]
+        report["library_rows_after_prolonged_scroll"] = len(library._shown_entries)
+        app.show_view("search")
+        app.update_idletasks()
 
         fixture = app.store.add_entry({
             "video_id": "abcdefghijk",
@@ -1159,6 +2591,8 @@ def _run_ci_smoke_test() -> int:
         app.cfg["theme"] = "light"
         app.cfg["accent"] = "Blue"
         app.cfg["volume"] = 42
+        app.volume_slider.set(42)
+        app._on_volume(42)
         app.cfg["download_dir"] = str(Path(data_dir) / "downloads")
         if not config_mod.save_config(app.cfg):
             raise RuntimeError("Could not save smoke-test settings.")
@@ -1171,6 +2605,8 @@ def _run_ci_smoke_test() -> int:
         report["settings_persisted"] = True
         report["config_path"] = str(config_mod.config_path())
 
+        app.manager.queue = manager_queue
+        downloads.rebuild()
         app.after(250, app._on_close)
         app.mainloop()
         if not app._closing:
@@ -1189,7 +2625,16 @@ def _run_ci_smoke_test() -> int:
         if app is not None and not getattr(app, "_closing", False):
             try:
                 app._begin_shutdown()
-                app.update_idletasks()
+                cleanup_deadline = time.monotonic() + 20
+                while not app._closing and time.monotonic() < cleanup_deadline:
+                    try:
+                        app.update()
+                    except Exception:
+                        break
+                    time.sleep(0.01)
+                if not app._closing:
+                    report.setdefault("cleanup_error", "Timed out waiting for background work to stop.")
+                    app._finalize_close()
             except Exception as exc:  # noqa: BLE001
                 report.setdefault("cleanup_error", f"{type(exc).__name__}: {exc}")
         if report_name:
@@ -1199,10 +2644,18 @@ def _run_ci_smoke_test() -> int:
                 target.write_text(json.dumps(report, indent=2), encoding="utf-8")
             except Exception:
                 result = 1
+        if previous_auto_check is None:
+            os.environ.pop("TUBEDESK_DISABLE_AUTO_UPDATE_CHECK", None)
+        else:
+            os.environ["TUBEDESK_DISABLE_AUTO_UPDATE_CHECK"] = previous_auto_check
     return result
 
 
 def main():
+    if "--unregister-toast-identity" in sys.argv[1:]:
+        if not unregister_native_toast_identity():
+            raise SystemExit("Could not remove TubeDesk's Windows notification registration.")
+        return
     if "--ci-smoke-test" in sys.argv[1:]:
         raise SystemExit(_run_ci_smoke_test())
     app = TubeDeskApp()

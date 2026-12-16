@@ -11,7 +11,10 @@ are recorded in `DEPENDENCY_SOURCES.txt` beside the application executable.
 | CustomTkinter | Desktop UI | MIT; `licenses/CustomTkinter-LICENSE` |
 | yt-dlp | YouTube metadata and media transfer | Public domain / Unlicense; `licenses/yt-dlp-LICENSE` |
 | Pillow | Image and thumbnail processing | MIT; `licenses/Pillow-LICENSE` |
-| Requests | Thumbnail HTTP requests | Apache-2.0; `licenses/Requests-LICENSE` and `licenses/Requests-NOTICE` |
+| Requests | Release metadata, verified update downloads, and thumbnail HTTP requests | Apache-2.0; `licenses/Requests-LICENSE` and `licenses/Requests-NOTICE` |
+| Windows-Toasts | Optional native Windows update notifications | Apache-2.0; `licenses/Windows-Toasts-LICENSE.txt` |
+| PyWinRT runtime and Windows projections | Native Windows notification bindings | MIT; `licenses/WinRT-LICENSE.txt` |
+| typing_extensions | WinRT runtime compatibility dependency | PSF-2.0; `licenses/typing_extensions-LICENSE.txt` |
 | python-mpv | Python binding for libmpv | Dual-licensed GPL-2.0-or-later or LGPL-2.1-or-later; both texts are included |
 | mpv / libmpv | Embedded playback engine | GPL-2.0-or-later or LGPL-2.1-or-later; see the included upstream license texts |
 | FFmpeg / FFprobe | Muxing, conversion, subtitles, and audio extraction | The selected BtbN `win64-gpl` build includes GPL components; applicable GPL/LGPL texts are included |

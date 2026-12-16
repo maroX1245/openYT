@@ -10,7 +10,9 @@ import pytest
 from scripts.verify_release_assets import verify_release_assets
 
 
-def _write_valid_portable(path: Path, *, include_mp4_tools: bool = True) -> None:
+def _write_valid_portable(
+    path: Path, *, include_mp4_tools: bool = True, include_update_licenses: bool = True,
+) -> None:
     manifest = "\n".join((
         "Component: mpv / libmpv runtime",
         "  asset: mpv-x86_64-20261210-git-afd386480c.7z",
@@ -25,6 +27,10 @@ def _write_valid_portable(path: Path, *, include_mp4_tools: bool = True) -> None
         archive.writestr("THIRD_PARTY_NOTICES.md", b"Third-party notices")
         archive.writestr("DEPENDENCY_SOURCES.txt", manifest)
         archive.writestr("licenses/mpv-LICENSE.txt", b"License fixture")
+        if include_update_licenses:
+            archive.writestr("licenses/Windows-Toasts-LICENSE.txt", b"License fixture")
+            archive.writestr("licenses/WinRT-LICENSE.txt", b"License fixture")
+            archive.writestr("licenses/typing_extensions-LICENSE.txt", b"License fixture")
         archive.writestr("_internal/mpv-runtime/libmpv-2.dll", b"MZ mpv fixture")
         archive.writestr("_internal/mpv-runtime/avcodec.dll", b"MZ codec fixture")
         if include_mp4_tools:
@@ -57,6 +63,16 @@ def test_release_artifact_verifier_rejects_missing_runtime_tools(tmp_path):
     _write_minimal_pe(installer)
 
     with pytest.raises(RuntimeError, match="ffmpeg.exe"):
+        verify_release_assets(portable, installer)
+
+
+def test_release_artifact_verifier_rejects_missing_updater_and_toast_licenses(tmp_path):
+    portable = tmp_path / "portable.zip"
+    installer = tmp_path / "installer.exe"
+    _write_valid_portable(portable, include_update_licenses=False)
+    _write_minimal_pe(installer)
+
+    with pytest.raises(RuntimeError, match="updater/notification dependency licenses"):
         verify_release_assets(portable, installer)
 
 

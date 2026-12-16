@@ -1,6 +1,13 @@
 """YouTube metadata service built on yt-dlp (search, video info, playlists)."""
 from __future__ import annotations
 
+import copy
+import hashlib
+import logging
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import yt_dlp
@@ -8,8 +15,13 @@ from yt_dlp.utils import DownloadError, ExtractorError, UnsupportedError
 
 from . import utils
 
+logger = logging.getLogger(__name__)
 SEARCH_LIMIT = 24
 PLAYLIST_LIMIT = 200
+SEARCH_CACHE_SECONDS = 300
+SEARCH_CACHE_MAX_ITEMS = 48
+_SEARCH_CACHE: OrderedDict[str, tuple[float, list[dict]]] = OrderedDict()
+_SEARCH_CACHE_LOCK = threading.Lock()
 ALLOWED_YOUTUBE_HOSTS = {
     "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
     "youtu.be", "www.youtu.be", "youtube-nocookie.com", "www.youtube-nocookie.com",
@@ -53,6 +65,53 @@ def base_opts(cfg: dict | None = None) -> dict:
     if ffmpeg:
         opts["ffmpeg_location"] = ffmpeg
     return opts
+
+
+def _search_cache_key(query: str, cfg: dict | None = None) -> str:
+    cfg = cfg or {}
+    cookie_path = str(cfg.get("cookies_file") or "")
+    cookie_signature = ""
+    if cookie_path:
+        try:
+            stat = Path(cookie_path).stat()
+            cookie_signature = f"{stat.st_mtime_ns}:{stat.st_size}"
+        except OSError:
+            cookie_signature = "missing"
+    identity = "\0".join((
+        " ".join(str(query).casefold().split()),
+        str(cfg.get("cookies_browser") or ""),
+        str(cfg.get("player_client") or ""),
+        cookie_path,
+        cookie_signature,
+    ))
+    return hashlib.sha256(identity.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _get_cached_search(key: str, now: float | None = None) -> list[dict] | None:
+    timestamp = time.monotonic() if now is None else now
+    with _SEARCH_CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(key)
+        if cached is None:
+            return None
+        created, items = cached
+        if timestamp - created >= SEARCH_CACHE_SECONDS:
+            _SEARCH_CACHE.pop(key, None)
+            return None
+        _SEARCH_CACHE.move_to_end(key)
+        return copy.deepcopy(items)
+
+
+def _cache_search(key: str, items: list[dict]) -> None:
+    with _SEARCH_CACHE_LOCK:
+        _SEARCH_CACHE[key] = (time.monotonic(), copy.deepcopy(items))
+        _SEARCH_CACHE.move_to_end(key)
+        while len(_SEARCH_CACHE) > SEARCH_CACHE_MAX_ITEMS:
+            _SEARCH_CACHE.popitem(last=False)
+
+
+def clear_search_cache() -> None:
+    with _SEARCH_CACHE_LOCK:
+        _SEARCH_CACHE.clear()
 
 
 def _canonical_youtube_url(url: str) -> str:
@@ -168,15 +227,29 @@ def fetch(parsed: dict, cfg: dict | None = None) -> list[dict]:
             query = str(parsed.get("query") or "").strip()
             if not query:
                 return []
+            cache_key = _search_cache_key(query, cfg)
+            cached = _get_cached_search(cache_key)
+            if cached is not None:
+                return cached
             sopts = dict(opts)
             sopts["extract_flat"] = "in_playlist"
+            sopts["socket_timeout"] = 8
+            sopts["retries"] = 1
+            sopts["extractor_retries"] = 1
             with yt_dlp.YoutubeDL(sopts) as ydl:
                 info = ydl.extract_info(f"ytsearch{SEARCH_LIMIT}:{query}", download=False)
             entries = (info or {}).get("entries") or []
-            return [_normalize(entry, flat=True) for entry in entries if entry]
+            results = [_normalize(entry, flat=True) for entry in entries if entry]
+            _cache_search(cache_key, results)
+            return copy.deepcopy(results)
 
         if kind not in ("video", "playlist"):
             raise ServiceError("Choose a YouTube search, video, playlist, or channel link.")
+        # Metadata calls are not downloads. Use a bounded timeout and one retry
+        # so a stale duration enrichment cannot occupy a worker indefinitely.
+        opts["socket_timeout"] = 12
+        opts["retries"] = 1
+        opts["extractor_retries"] = 1
         url = _canonical_youtube_url(str(parsed.get("url") or ""))
         if kind == "playlist":
             popts = dict(opts)
@@ -203,7 +276,7 @@ def fetch(parsed: dict, cfg: dict | None = None) -> list[dict]:
         return [_normalize(info)]
     except ServiceError:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise ServiceError(_friendly(exc)) from exc
 
 

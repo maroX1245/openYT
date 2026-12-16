@@ -7,8 +7,14 @@ import yt_dlp
 
 from tubedesk import downloader
 from tubedesk.downloader import (
-    STATE_CANCELED, STATE_DONE, STATE_ERROR, STATE_PAUSED, STATE_QUEUED,
-    DownloadManager, DownloadTask, TaskCanceled,
+    STATE_CANCELED,
+    STATE_DONE,
+    STATE_ERROR,
+    STATE_PAUSED,
+    STATE_QUEUED,
+    DownloadManager,
+    DownloadTask,
+    TaskCanceled,
 )
 
 VIDEO_ID = "abcdefghijk"

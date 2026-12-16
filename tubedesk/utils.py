@@ -11,8 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "TubeDesk"
-APP_VERSION = "1.1.0"
-REPO_URL = "https://github.com/maroX1245/TubeDesk"
+APP_VERSION = "1.2.0"
+APP_USER_MODEL_ID = "TubeDesk.Desktop"
+REPO_URL = "https://github.com/maroX1245/openYT"
 
 # ----------------------------------------------------------------------------
 # Paths
@@ -64,7 +65,7 @@ def configure_windows_app() -> None:
         except Exception:
             ctypes.windll.user32.SetProcessDPIAware()
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TubeDesk.Desktop")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
         except Exception:
             pass
     except Exception:
@@ -187,7 +188,7 @@ def clean_error(msg: str, limit: int = 220) -> str:
     msg = re.sub(r"\x1b\[[0-9;]*m", "", str(msg or ""))
     msg = msg.replace("ERROR: ", "").strip()
     # trim multi-line yt-dlp noise down to the first meaningful line
-    lines = [l.strip() for l in msg.splitlines() if l.strip()]
+    lines = [line.strip() for line in msg.splitlines() if line.strip()]
     msg = lines[0] if lines else "Unknown error"
     return truncate(msg, limit)
 
@@ -290,7 +291,7 @@ def open_in_explorer(path: str, select_file: bool = False):
             if select_file and os.path.isfile(path):
                 subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
             else:
-                os.startfile(path)  # noqa: S606
+                os.startfile(path)
         elif sys.platform == "darwin":
             subprocess.Popen(["open", "-R" if select_file else "", path] if select_file else ["open", path])
         else:
